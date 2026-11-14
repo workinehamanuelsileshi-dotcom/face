@@ -8,9 +8,18 @@ interface FaceProps {
   theme: Theme;
   onClick?: () => void;
   onDoubleClick?: () => void;
+  isSpeaking?: boolean;
+  isListening?: boolean;
 }
 
-export const Face: React.FC<FaceProps> = ({ state, theme, onClick, onDoubleClick }) => {
+export const Face: React.FC<FaceProps> = ({
+  state,
+  theme,
+  onClick,
+  onDoubleClick,
+  isSpeaking = false,
+  isListening = false,
+}) => {
   const [isBlinking, setIsBlinking] = useState(false);
   const [isDoubleBlinking, setIsDoubleBlinking] = useState(false);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
@@ -67,7 +76,7 @@ export const Face: React.FC<FaceProps> = ({ state, theme, onClick, onDoubleClick
 
     let timeoutId: NodeJS.Timeout;
     const triggerBlink = () => {
-      if (state === 'sleeping' || state === 'listening') return;
+      if (state === 'sleeping' || state === 'listening' || state === 'speaking' || state === 'thinking') return;
       setIsBlinking(true);
       setTimeout(() => {
         setIsBlinking(false);
@@ -89,12 +98,13 @@ export const Face: React.FC<FaceProps> = ({ state, theme, onClick, onDoubleClick
 
   // Speaking mouth articulation
   useEffect(() => {
-    if (state !== 'speaking' || reducedMotion) return;
+    if (state !== 'speaking' && !isSpeaking) return;
+    if (reducedMotion) return;
     const interval = setInterval(() => {
       setSpeakingPhase((prev) => (prev + 1) % 4);
     }, 160);
     return () => clearInterval(interval);
-  }, [state, reducedMotion]);
+  }, [state, isSpeaking, reducedMotion]);
 
   const isThinking = state === 'thinking';
   const baseGazeX = isThinking ? Math.sin(Date.now() / 500) * 5 : mousePos.x;
@@ -104,42 +114,55 @@ export const Face: React.FC<FaceProps> = ({ state, theme, onClick, onDoubleClick
   const gazeY = baseGazeY + (state === 'idle' || state === 'listening' ? saccadeOffset.y : 0);
   const blinkingActive = isBlinking || isDoubleBlinking || state === 'sleeping';
 
+  const showAudioWave = isSpeaking || isListening || state === 'speaking' || state === 'listening';
+
   return (
-    <div
-      onClick={onClick}
-      onDoubleClick={onDoubleClick}
-      className={`relative flex items-center justify-center cursor-pointer select-none transition-transform duration-700 w-[78vw] max-w-[400px] sm:w-[32vw] sm:max-w-[440px] aspect-square rounded-full bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-2xl overflow-hidden group ${
-        !reducedMotion ? 'animate-breath' : ''
-      }`}
-    >
-      {/* Listening aura */}
-      {state === 'listening' && (
-        <div className="absolute inset-0 rounded-full border border-zinc-300/30 dark:border-zinc-700/30 animate-ping pointer-events-none" style={{ animationDuration: '4s' }} />
+    <div className="relative flex items-center justify-center">
+      {/* SVG-based audio wave ring indicating audio activity */}
+      {showAudioWave && !reducedMotion && (
+        <>
+          <div
+            className="absolute -inset-5 rounded-full border-2 border-zinc-400/30 dark:border-zinc-500/30 animate-ping pointer-events-none"
+            style={{ animationDuration: '2.5s' }}
+          />
+          <div
+            className="absolute -inset-10 rounded-full border border-dashed border-zinc-300/25 dark:border-zinc-600/25 animate-pulse pointer-events-none"
+            style={{ animationDuration: '1.8s' }}
+          />
+        </>
       )}
 
-      {/* Thinking orbital motion */}
-      {isThinking && (
-        <div className="absolute inset-4 rounded-full border border-dashed border-zinc-300/40 dark:border-zinc-700/40 animate-spin pointer-events-none" style={{ animationDuration: '15s' }} />
-      )}
-
-      <svg
-        viewBox="0 0 400 400"
-        className="w-[88%] h-[88%] overflow-visible"
+      <div
+        onClick={onClick}
+        onDoubleClick={onDoubleClick}
+        className={`relative flex items-center justify-center cursor-pointer select-none transition-transform duration-700 w-[78vw] max-w-[400px] sm:w-[32vw] sm:max-w-[440px] aspect-square rounded-full bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-2xl overflow-hidden group ${
+          !reducedMotion ? 'animate-breath' : ''
+        }`}
       >
-        <g
-          transform={`translate(${gazeX * 0.4}, ${gazeY * 0.4})`}
-          style={{ willChange: 'transform', transition: 'transform 0.15s cubic-bezier(0.16, 1, 0.3, 1)' }}
+        {/* Thinking orbital motion */}
+        {isThinking && (
+          <div className="absolute inset-4 rounded-full border border-dashed border-zinc-300/40 dark:border-zinc-700/40 animate-spin pointer-events-none" style={{ animationDuration: '15s' }} />
+        )}
+
+        <svg
+          viewBox="0 0 400 400"
+          className="w-[88%] h-[88%] overflow-visible"
         >
-          {/* Left Eye */}
-          <Eye side="left" state={state} theme={theme} gazeX={gazeX} gazeY={gazeY} isBlinking={blinkingActive} />
+          <g
+            transform={`translate(${gazeX * 0.4}, ${gazeY * 0.4})`}
+            style={{ willChange: 'transform', transition: 'transform 0.15s cubic-bezier(0.16, 1, 0.3, 1)' }}
+          >
+            {/* Left Eye */}
+            <Eye side="left" state={state} theme={theme} gazeX={gazeX} gazeY={gazeY} isBlinking={blinkingActive} />
 
-          {/* Right Eye */}
-          <Eye side="right" state={state} theme={theme} gazeX={gazeX} gazeY={gazeY} isBlinking={blinkingActive} />
+            {/* Right Eye */}
+            <Eye side="right" state={state} theme={theme} gazeX={gazeX} gazeY={gazeY} isBlinking={blinkingActive} />
 
-          {/* Mouth */}
-          <Mouth state={state} theme={theme} speakingPhase={speakingPhase} />
-        </g>
-      </svg>
+            {/* Mouth */}
+            <Mouth state={state} theme={theme} speakingPhase={speakingPhase} />
+          </g>
+        </svg>
+      </div>
     </div>
   );
 };

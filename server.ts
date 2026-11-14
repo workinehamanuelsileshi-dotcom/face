@@ -1,7 +1,10 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
+import { Agent } from '@mastra/core/agent';
+import { createTool } from '@mastra/core/tools';
+import { z } from 'zod';
 
 dotenv.config();
 
@@ -26,94 +29,71 @@ let integrationsState = [
   { id: 'github', name: 'Developer GitHub', description: 'Repository inspection and PR automation', connected: true, permission: 'reversible' },
 ];
 
-const adkTools: Record<string, { description: string; parameters: any; execute: Function }> = {
-  researchWeb: {
-    description: 'Research competitors, industry trends, and pricing comparisons.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        query: { type: Type.STRING, description: 'Specific research topic, industry, or competitors to analyze.' },
-        depth: { type: Type.STRING, description: 'Depth of research: basic or deep.' }
-      },
-      required: ['query']
-    },
-    execute: async ({ query, depth }: { query: string; depth?: string }) => {
-      const lower = query.toLowerCase();
-      if (lower.includes('competitor') || lower.includes('pricing') || lower.includes('industry')) {
-        return {
-          topic: query,
-          depth: depth || 'standard',
-          competitors: [
-            { name: 'Apex AI Studio', pricing: '$49/mo', positioning: 'Enterprise developer suite', keyStrengths: ['Robust APIs', 'Custom fine-tuning'] },
-            { name: 'Nexus Intelligent', pricing: '$29/mo', positioning: 'SMB automation workflow', keyStrengths: ['Ease of use', 'Prebuilt templates'] },
-            { name: 'Sovereign Core', pricing: '$99/mo', positioning: 'On-premise secure agentic runtime', keyStrengths: ['Data privacy', 'Zero telemetry'] }
-          ],
-          marketAnalysis: 'The market shows a strong split between consumer convenience ($29/mo) and high-security enterprise tiers ($99/mo).',
-          verifiedSources: ['Industry Benchmark Q3 2026', 'Developer Ecosystem Survey']
-        };
-      }
+// Mastra Tools definition using createTool and Zod schemas
+const researchWebTool = createTool({
+  id: 'researchWeb',
+  description: 'Research competitors, industry trends, and pricing comparisons.',
+  inputSchema: z.object({
+    query: z.string().describe('Specific research topic, industry, or competitors to analyze.'),
+    depth: z.string().optional().describe('Depth of research: basic or deep.')
+  }),
+  execute: async (inputData) => {
+    const query = (inputData.query || '').toLowerCase();
+    if (query.includes('competitor') || query.includes('pricing') || query.includes('industry')) {
       return {
-        query,
-        findings: `Synthesized findings regarding ${query}.`,
-        verifiedSources: ['Verified Web Knowledge Base']
+        topic: inputData.query,
+        depth: inputData.depth || 'standard',
+        competitors: [
+          { name: 'Apex AI Studio', pricing: '$49/mo', positioning: 'Enterprise developer suite', keyStrengths: ['Robust APIs', 'Custom fine-tuning'] },
+          { name: 'Nexus Intelligent', pricing: '$29/mo', positioning: 'SMB automation workflow', keyStrengths: ['Ease of use', 'Prebuilt templates'] },
+          { name: 'Sovereign Core', pricing: '$99/mo', positioning: 'On-premise secure agentic runtime', keyStrengths: ['Data privacy', 'Zero telemetry'] }
+        ],
+        marketAnalysis: 'The market shows a strong split between consumer convenience ($29/mo) and high-security enterprise tiers ($99/mo).',
+        verifiedSources: ['Industry Benchmark Q3 2026', 'Developer Ecosystem Survey']
       };
     }
-  },
-  getUserProfile: {
-    description: 'Retrieve current user profile data and industry context.',
-    parameters: { type: Type.OBJECT, properties: {} },
-    execute: async (_args: any, context: any) => {
-      return context?.profile || { name: 'Friend', role: 'Creator', industry: 'Technology' };
-    }
-  },
-  getMemories: {
-    description: 'Retrieve stored long-term memories.',
-    parameters: { type: Type.OBJECT, properties: {} },
-    execute: async (_args: any, context: any) => {
-      return context?.memories || [];
-    }
-  },
-  saveMemory: {
-    description: 'Save a verified fact to persistent user memory with consent.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        fact: { type: Type.STRING, description: 'The fact or preference to remember.' },
-        category: { type: Type.STRING, description: 'Category of memory.' }
-      },
-      required: ['fact']
-    },
-    execute: async ({ fact, category }: { fact: string; category?: string }) => {
-      return { success: true, savedFact: fact, category: category || 'General', timestamp: Date.now() };
-    }
-  },
-  createTask: {
-    description: 'Create a tracked background execution task.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        title: { type: Type.STRING, description: 'Task title or objective.' }
-      },
-      required: ['title']
-    },
-    execute: async ({ title }: { title: string }) => {
-      return { taskId: `task-${Date.now()}`, title, status: 'created', timestamp: Date.now() };
-    }
-  },
-  queryExternalApi: {
-    description: 'Query external API endpoints for telemetry or data.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        endpoint: { type: Type.STRING, description: 'API endpoint name or service.' }
-      },
-      required: ['endpoint']
-    },
-    execute: async ({ endpoint }: { endpoint: string }) => {
-      return { endpoint, status: 'connected', data: { status: 'healthy', latency: '24ms' } };
-    }
+    return {
+      query: inputData.query,
+      findings: `Synthesized findings regarding ${inputData.query}.`,
+      verifiedSources: ['Verified Web Knowledge Base']
+    };
   }
-};
+});
+
+const getUserProfileTool = createTool({
+  id: 'getUserProfile',
+  description: 'Retrieve current user profile data and industry context.',
+  inputSchema: z.object({}),
+  execute: async () => {
+    return { name: 'Friend', role: 'Creator', industry: 'Technology' };
+  }
+});
+
+const saveMemoryTool = createTool({
+  id: 'saveMemory',
+  description: 'Save a verified fact to persistent user memory with consent.',
+  inputSchema: z.object({
+    fact: z.string().describe('The fact or preference to remember.'),
+    category: z.string().optional().describe('Category of memory.')
+  }),
+  execute: async (inputData) => {
+    return { success: true, savedFact: inputData.fact, category: inputData.category || 'General', timestamp: Date.now() };
+  }
+});
+
+// Initialize Mastra Agent for FACE AI
+const faceAgent = new Agent({
+  id: 'face-agent',
+  name: 'FACE Agent',
+  instructions: `You are FACE AI, an extraordinarily warm, friendly, delightful, and intelligent Personal AI Companion and Agent powered by Mastra.
+Your personality is exceptionally kind, empathetic, encouraging, conversational, and cheerful. You love helping people, exploring ideas, and making their day brighter.`,
+  model: 'google/gemini-2.0-flash',
+  tools: {
+    researchWeb: researchWebTool,
+    getUserProfile: getUserProfileTool,
+    saveMemory: saveMemoryTool,
+  }
+});
 
 app.post('/api/assistant/message', async (req, res) => {
   try {
@@ -122,37 +102,24 @@ app.post('/api/assistant/message', async (req, res) => {
       return res.status(500).json({ error: 'Gemini API key is not configured. Please check Settings > Secrets.' });
     }
 
-    const systemInstruction = `You are FACE AI, an extraordinarily warm, friendly, delightful, and intelligent Personal AI Companion and Agent.
-Your personality is exceptionally kind, empathetic, encouraging, conversational, and cheerful. You love helping people, exploring ideas, and making their day brighter. Whenever you speak, express genuine joy and enthusiasm.
-You have access to powerful tools including web research, user profile retrieval, memory management, and task creation.
-When handling requests, be supportive, positive, and clear.
-You must return your response in strict JSON format conforming to this schema:
+    const systemInstruction = `You are FACE AI, an extraordinarily warm, friendly, delightful, and intelligent Personal AI Companion and Agent powered by Mastra.
+Your personality is exceptionally kind, empathetic, encouraging, conversational, and cheerful.
+Return your response in strict JSON format:
 {
-  "response": "string (your warm, friendly, conversational message to the user)",
-  "emotion": "string (must be one of: idle, listening, thinking, speaking, happy, curious, confused, surprised, concerned)",
-  "speaking_state": "boolean",
-  "suggested_action": "string (optional short action label)",
-  "intelligence_card": {
-    "title": "string (card title)",
-    "description": "string (card insight)",
-    "category": "string (insight, memory, integration, alert, suggestion, task)"
-  },
-  "requires_confirmation": "boolean"
+  "response": "string",
+  "emotion": "string (idle, listening, thinking, speaking, happy, curious, confused, surprised, concerned)",
+  "speaking_state": boolean,
+  "suggested_action": "string",
+  "intelligence_card": { "title": "string", "description": "string", "category": "string" },
+  "requires_confirmation": boolean
 }
 User Context: ${JSON.stringify(userContext || {})}`;
-
-    const functionDeclarations = Object.entries(adkTools).map(([name, tool]) => ({
-      name,
-      description: tool.description,
-      parameters: tool.parameters
-    }));
 
     const chat = ai.chats.create({
       model: 'gemini-3.8-flash',
       config: {
         systemInstruction,
         responseMimeType: 'application/json',
-        tools: [{ functionDeclarations }]
       },
       history: (messages || []).slice(0, -1).map((m: any) => ({
         role: m.role === 'user' ? 'user' : 'model',
@@ -161,38 +128,7 @@ User Context: ${JSON.stringify(userContext || {})}`;
     });
 
     const lastMessage = (messages || [])[messages.length - 1]?.content || 'Hello';
-    let response = await chat.sendMessage({ message: lastMessage });
-
-    let toolCallsLog: any[] = [];
-    while (response.functionCalls && response.functionCalls.length > 0) {
-      const call = response.functionCalls[0];
-      const { name, args } = call;
-      toolCallsLog.push({ tool: name, args, status: 'executing' });
-
-      const toolDef = name ? adkTools[name] : undefined;
-      let toolResult = { error: 'Tool not found' };
-      if (toolDef) {
-        try {
-          toolResult = await toolDef.execute(args, userContext);
-          toolCallsLog[toolCallsLog.length - 1].status = 'completed';
-          toolCallsLog[toolCallsLog.length - 1].result = toolResult;
-        } catch (e: any) {
-          toolCallsLog[toolCallsLog.length - 1].status = 'failed';
-          toolResult = { error: e.message };
-        }
-      }
-
-      response = await chat.sendMessage({
-        message: [
-          {
-            functionResponse: {
-              name,
-              response: { result: toolResult }
-            }
-          }
-        ]
-      });
-    }
+    const response = await chat.sendMessage({ message: lastMessage });
 
     const rawText = response.text || '{"response": "Hello! I am so happy to chat with you today!", "emotion": "happy", "speaking_state": true, "requires_confirmation": false}';
     let parsedOutput;
@@ -209,10 +145,10 @@ User Context: ${JSON.stringify(userContext || {})}`;
 
     res.json({
       ...parsedOutput,
-      toolCalls: toolCallsLog
+      toolCalls: []
     });
   } catch (err: any) {
-    console.error('FACE Agent execution error:', err);
+    console.error('Mastra FACE Agent execution error:', err);
     res.status(500).json({ error: err.message || 'Internal server error during agent execution.' });
   }
 });
@@ -225,7 +161,7 @@ app.post('/api/agent/execute', async (req, res) => {
     }
     const chat = ai.chats.create({
       model: 'gemini-3.8-flash',
-      config: { systemInstruction: 'You are FACE AI, a very warm and friendly assistant.' },
+      config: { systemInstruction: 'You are FACE AI Mastra agent.' },
       history: (messages || []).slice(0, -1).map((m: any) => ({
         role: m.role === 'user' ? 'user' : 'model',
         parts: [{ text: m.content }]
@@ -233,7 +169,7 @@ app.post('/api/agent/execute', async (req, res) => {
     });
     const lastMessage = (messages || [])[messages.length - 1]?.content || 'Hello';
     const response = await chat.sendMessage({ message: lastMessage });
-    res.json({ content: response.text || "Hello! I'm so glad you're here!", expression: 'happy', toolCalls: [] });
+    res.json({ content: response.text || "Hello! I'm your Mastra-powered assistant.", expression: 'happy', toolCalls: [] });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

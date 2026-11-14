@@ -3,6 +3,7 @@ import { Face } from './components/Face';
 import { IntelligenceCard } from './components/IntelligenceCard';
 import { ControlCenterButton } from './components/ControlCenterButton';
 import { ControlCenterPanel } from './components/ControlCenterPanel';
+import { ThoughtBubbles } from './components/ThoughtBubbles';
 import {
   FaceState,
   Theme,
@@ -39,6 +40,7 @@ export default function App() {
   ]);
 
   const [isVoiceActive, setIsVoiceActive] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const recognitionRef = useRef<any>(null);
   const isSpeakingRef = useRef(false);
 
@@ -211,20 +213,30 @@ export default function App() {
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = settings.voiceSpeed;
+    utterance.pitch = 1.0;
+
+    const voices = window.speechSynthesis.getVoices();
+    const naturalVoice = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Samantha') || v.name.includes('Daniel') || v.name.includes('Karen'))) || voices.find(v => v.lang.startsWith('en'));
+    if (naturalVoice) {
+      utterance.voice = naturalVoice;
+    }
 
     utterance.onstart = () => {
       isSpeakingRef.current = true;
+      setIsSpeaking(true);
       setFaceState('speaking');
     };
 
     utterance.onend = () => {
       isSpeakingRef.current = false;
+      setIsSpeaking(false);
       setFaceState('listening');
       onEnded?.();
     };
 
     utterance.onerror = () => {
       isSpeakingRef.current = false;
+      setIsSpeaking(false);
       setFaceState('idle');
       onEnded?.();
     };
@@ -474,13 +486,18 @@ export default function App() {
         </div>
       ))}
 
-      {/* Central Circular Face */}
-      <Face
-        state={faceState}
-        theme={theme}
-        onClick={handleScreenClick}
-        onDoubleClick={toggleTheme}
-      />
+      {/* Central Circular Face with Thought Bubbles */}
+      <div className="relative flex items-center justify-center">
+        <ThoughtBubbles isThinking={faceState === 'thinking'} />
+        <Face
+          state={faceState}
+          theme={theme}
+          onClick={handleScreenClick}
+          onDoubleClick={toggleTheme}
+          isSpeaking={isSpeaking}
+          isListening={isVoiceActive}
+        />
+      </div>
 
       {/* Floating Control Center Button */}
       <div onClick={(e) => e.stopPropagation()}>
