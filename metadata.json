@@ -1,0 +1,10 @@
+{
+  "name": "Face AI",
+  "description": "A premium, face-first AI assistant application with emotional expressions, voice and text interaction, and Apple-level minimalism.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

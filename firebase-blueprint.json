@@ -1,0 +1,55 @@
+{
+  "entities": {
+    "userProfile": {
+      "title": "User Profile",
+      "description": "User profile information and agent preferences",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 100 },
+        "role": { "type": "string", "maxLength": 100 },
+        "language": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["name", "email"]
+    },
+    "memoryItem": {
+      "title": "Memory Item",
+      "description": "Long-term persistent memories learned by the personal agent",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string", "maxLength": 50 },
+        "fact": { "type": "string", "maxLength": 500 },
+        "timestamp": { "type": "number" },
+        "userId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["category", "fact", "timestamp", "userId"]
+    },
+    "agentTask": {
+      "title": "Agent Task",
+      "description": "Agent orchestration tasks and execution logs",
+      "type": "object",
+      "properties": {
+        "request": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "running", "awaiting_approval", "completed", "failed", "cancelled"] },
+        "result": { "type": "string", "maxLength": 2000 },
+        "timestamp": { "type": "number" },
+        "userId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["request", "status", "timestamp", "userId"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "userProfile",
+      "description": "User profile document"
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": "memoryItem",
+      "description": "User memories collection"
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": "agentTask",
+      "description": "User agent tasks collection"
+    }
+  }
+}
