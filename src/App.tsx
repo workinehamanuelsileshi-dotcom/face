@@ -18,7 +18,7 @@ import {
 import { auth, loginWithGoogle, logoutUser, db } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, getDoc, setDoc, collection, getDocs, addDoc, deleteDoc } from 'firebase/firestore';
-import { LogIn, LogOut, ShieldCheck } from 'lucide-react';
+import { LogIn, LogOut, ShieldCheck, Mic, MicOff, Send } from 'lucide-react';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -45,6 +45,15 @@ export default function App() {
   const isSpeakingRef = useRef(false);
 
   const [isControlCenterOpen, setIsControlCenterOpen] = useState(false);
+  const [inputText, setInputText] = useState('');
+
+  const handleSendMessage = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!inputText.trim()) return;
+    const text = inputText;
+    setInputText('');
+    handleUserSpeech(text);
+  };
 
   // User Profile
   const [userProfile, setUserProfile] = useState<UserProfile>({
@@ -285,6 +294,12 @@ export default function App() {
           userContext: { profile: userProfile, memories: memoryItems },
         }),
       });
+
+      const contentType = res.headers.get('content-type');
+      if (!contentType || !contentType.includes('application/json')) {
+        const text = await res.text();
+        throw new Error(text.startsWith('<!doctype') ? 'Server returned an HTML error page (check backend logs or API key).' : text || 'Server returned invalid response.');
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -566,6 +581,52 @@ export default function App() {
           onToggleTheme={toggleTheme}
           agentTasks={agentTasks}
         />
+      </div>
+
+      {/* Floating Chat / Voice Input Bar */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="absolute bottom-6 left-1/2 -translate-x-1/2 z-40 w-[92%] max-w-[480px] flex items-center gap-2 p-2 rounded-2xl bg-white/90 dark:bg-zinc-900/90 backdrop-blur-2xl border border-zinc-200/80 dark:border-zinc-800/80 shadow-2xl"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            if (isVoiceActive) {
+              setIsVoiceActive(false);
+              setFaceState('idle');
+              if (recognitionRef.current) recognitionRef.current.abort();
+            } else {
+              setIsVoiceActive(true);
+              startListening();
+            }
+          }}
+          className={`p-2.5 rounded-xl transition-all ${
+            isVoiceActive
+              ? 'bg-rose-500 text-white animate-pulse shadow-md shadow-rose-500/30'
+              : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+          }`}
+          title={isVoiceActive ? 'Stop Microphone' : 'Start Microphone'}
+        >
+          {isVoiceActive ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+        </button>
+
+        <form onSubmit={handleSendMessage} className="flex-1 flex items-center gap-2">
+          <input
+            type="text"
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            placeholder={isVoiceActive ? 'Listening to voice...' : 'Type a message or ask anything...'}
+            className="w-full bg-transparent text-sm text-zinc-800 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none px-2"
+          />
+          <button
+            type="submit"
+            disabled={!inputText.trim()}
+            className="p-2.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+            title="Send Message"
+          >
+            <Send className="w-4 h-4" />
+          </button>
+        </form>
       </div>
     </div>
   );

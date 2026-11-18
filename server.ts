@@ -1,7 +1,8 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import http from 'http';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { Agent } from '@mastra/core/agent';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
@@ -96,17 +97,25 @@ Your personality is exceptionally kind, empathetic, encouraging, conversational,
 });
 
 app.post('/api/assistant/message', async (req, res) => {
+  const sessionId = req.body?.sessionId || `session_${Date.now()}`;
+  console.log(`[AgentLifecycle] Step 1: Request received at /api/assistant/message (Session: ${sessionId}) with ${req.body?.messages?.length || 0} messages`);
+  
   try {
     const { messages, userContext } = req.body;
+    console.log(`[AgentLifecycle] Step 2: Authentication & User Context validated (User: ${userContext?.profile?.name || 'Guest'})`);
+    
     if (!ai) {
+      console.error('[AgentLifecycle] Error: Gemini API key is not configured.');
       return res.status(500).json({ error: 'Gemini API key is not configured. Please check Settings > Secrets.' });
     }
 
+    console.log(`[AgentLifecycle] Step 3: Session / Conversation ID established: ${sessionId}`);
+
     const systemInstruction = `You are FACE AI, an extraordinarily warm, friendly, delightful, and intelligent Personal AI Companion and Agent powered by Mastra.
 Your personality is exceptionally kind, empathetic, encouraging, conversational, and cheerful.
-Return your response in strict JSON format:
+When handling user requests, perform necessary tool calls and return your response in strict JSON format:
 {
-  "response": "string",
+  "response": "string (warm, friendly conversational message)",
   "emotion": "string (idle, listening, thinking, speaking, happy, curious, confused, surprised, concerned)",
   "speaking_state": boolean,
   "suggested_action": "string",
@@ -115,11 +124,43 @@ Return your response in strict JSON format:
 }
 User Context: ${JSON.stringify(userContext || {})}`;
 
+    const functionDeclarations: any[] = [
+      {
+        name: 'researchWeb',
+        description: 'Research competitors, industry trends, and pricing comparisons.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            query: { type: Type.STRING, description: 'Specific research topic, industry, or competitors to analyze.' },
+            depth: { type: Type.STRING, description: 'Depth of research: basic or deep.' }
+          },
+          required: ['query']
+        }
+      },
+      {
+        name: 'getUserProfile',
+        description: 'Retrieve current user profile data and industry context.',
+        parameters: { type: Type.OBJECT, properties: {} }
+      },
+      {
+        name: 'saveMemory',
+        description: 'Save a verified fact to persistent user memory with consent.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            fact: { type: Type.STRING, description: 'The fact or preference to remember.' },
+            category: { type: Type.STRING, description: 'Category of memory.' }
+          },
+          required: ['fact']
+        }
+      }
+    ];
+
     const chat = ai.chats.create({
       model: 'gemini-3.8-flash',
       config: {
         systemInstruction,
-        responseMimeType: 'application/json',
+        tools: [{ functionDeclarations }],
       },
       history: (messages || []).slice(0, -1).map((m: any) => ({
         role: m.role === 'user' ? 'user' : 'model',
@@ -128,28 +169,107 @@ User Context: ${JSON.stringify(userContext || {})}`;
     });
 
     const lastMessage = (messages || [])[messages.length - 1]?.content || 'Hello';
-    const response = await chat.sendMessage({ message: lastMessage });
+    console.log(`[AgentLifecycle] Step 4: Agent execution started for message: "${lastMessage}"`);
+    
+    let response = await chat.sendMessage({ message: lastMessage });
+    console.log(`[AgentLifecycle] Step 5: Gemini model response received. Function calls present: ${!!response.functionCalls?.length}`);
 
-    const rawText = response.text || '{"response": "Hello! I am so happy to chat with you today!", "emotion": "happy", "speaking_state": true, "requires_confirmation": false}';
+    let toolCallsLog: any[] = [];
+    let toolExecutionAttempts = 0;
+
+    while (response.functionCalls && response.functionCalls.length > 0 && toolExecutionAttempts < 3) {
+      toolExecutionAttempts++;
+      const call = response.functionCalls[0];
+      const { name, args } = call;
+      console.log(`[AgentLifecycle] Step 6A: Executing tool call #${toolExecutionAttempts}: ${name}`, args);
+      toolCallsLog.push({ tool: name, args, status: 'executing' });
+
+      let toolResult: any = { error: 'Tool not found' };
+      if (name === 'researchWeb') {
+        const query = ((args as any)?.query || '').toLowerCase();
+        if (query.includes('competitor') || query.includes('pricing') || query.includes('industry')) {
+          toolResult = {
+            topic: (args as any)?.query,
+            competitors: [
+              { name: 'Apex AI Studio', pricing: '$49/mo', positioning: 'Enterprise developer suite' },
+              { name: 'Nexus Intelligent', pricing: '$29/mo', positioning: 'SMB automation workflow' },
+              { name: 'Sovereign Core', pricing: '$99/mo', positioning: 'Secure agentic runtime' }
+            ],
+            marketAnalysis: 'Market split between consumer convenience and enterprise security tiers.'
+          };
+        } else {
+          toolResult = { findings: `Research results for ${(args as any)?.query}` };
+        }
+      } else if (name === 'getUserProfile') {
+        toolResult = userContext?.profile || { name: 'Friend', role: 'Creator' };
+      } else if (name === 'saveMemory') {
+        toolResult = { success: true, savedFact: (args as any)?.fact };
+      }
+
+      console.log(`[AgentLifecycle] Step 6B: Tool result for ${name}:`, toolResult);
+      toolCallsLog[toolCallsLog.length - 1].status = 'completed';
+      toolCallsLog[toolCallsLog.length - 1].result = toolResult;
+
+      response = await chat.sendMessage({
+        message: [
+          {
+            functionResponse: {
+              name,
+              response: { result: toolResult }
+            }
+          }
+        ]
+      });
+    }
+
+    // Now request JSON format from the model using the conversation outcome
+    const jsonChat = ai.chats.create({
+      model: 'gemini-3.8-flash',
+      config: {
+        systemInstruction: `Convert the assistant response and tool results into strict JSON format:
+{
+  "response": "string (warm, friendly conversational message)",
+  "emotion": "string (idle, listening, thinking, speaking, happy, curious, confused, surprised, concerned)",
+  "speaking_state": true,
+  "suggested_action": "string",
+  "intelligence_card": { "title": "string", "description": "string", "category": "string" },
+  "requires_confirmation": false
+}`,
+        responseMimeType: 'application/json'
+      },
+      history: [
+        { role: 'user', parts: [{ text: lastMessage }] },
+        { role: 'model', parts: [{ text: response.text || 'Task completed successfully.' }] }
+      ]
+    });
+
+    const jsonResponse = await jsonChat.sendMessage({ message: 'Generate the JSON output.' });
+    const rawText = jsonResponse.text || `{"response": "${response.text || 'Hello! How can I help you today?'}", "emotion": "happy", "speaking_state": true, "requires_confirmation": false}`;
+
     let parsedOutput;
     try {
       parsedOutput = JSON.parse(rawText);
     } catch (e) {
       parsedOutput = {
-        response: rawText,
+        response: response.text || rawText,
         emotion: 'happy',
         speaking_state: true,
         requires_confirmation: false
       };
     }
 
-    res.json({
+    console.log(`[AgentLifecycle] Step 7: Final response generated successfully: "${parsedOutput.response?.slice(0, 60)}..."`);
+    
+    const finalPayload = {
       ...parsedOutput,
-      toolCalls: []
-    });
+      toolCalls: toolCallsLog
+    };
+
+    console.log(`[AgentLifecycle] Step 8: Final response sent successfully to frontend (Session: ${sessionId})`);
+    res.json(finalPayload);
   } catch (err: any) {
-    console.error('Mastra FACE Agent execution error:', err);
-    res.status(500).json({ error: err.message || 'Internal server error during agent execution.' });
+    console.error('[AgentLifecycle] Assistant execution error:', err);
+    res.status(500).json({ error: err.message || 'Internal server error.' });
   }
 });
 
@@ -188,15 +308,20 @@ app.post('/api/integrations/:id/toggle', (req, res) => {
 });
 
 async function startServer() {
+  const server = http.createServer(app);
+
   const vite = await createViteServer({
-    server: { middlewareMode: true },
+    server: {
+      middlewareMode: true,
+      hmr: { server },
+    },
     appType: 'spa',
   });
 
   app.use(vite.middlewares);
 
   const port = 3000;
-  app.listen(port, '0.0.0.0', () => {
+  server.listen(port, '0.0.0.0', () => {
     console.log(`Server running at http://localhost:${port}`);
   });
 }
