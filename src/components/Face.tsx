@@ -1,31 +1,37 @@
-import React, { useEffect, useState } from 'react';
-import { FaceState, Theme } from '../types';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { CommunicationState, Theme } from '../types';
 import { Eye } from './Eye';
+import { Eyebrows } from './Eyebrows';
 import { Mouth } from './Mouth';
+import { useFaceAnimationController } from '../controllers/FaceAnimationController';
+import { useFaceInteractionController } from '../controllers/FaceInteractionController';
 
 interface FaceProps {
-  state: FaceState;
+  state: CommunicationState;
   theme: Theme;
-  onClick?: () => void;
-  onDoubleClick?: () => void;
+  speechAmplitude?: number;
   isSpeaking?: boolean;
-  isListening?: boolean;
+  acknowledgmentNonce?: number;
+  presenterGazeBias?: { x: number; y: number };
+  onSingleTap?: () => void;
+  onInterruptSpeaking?: () => void;
 }
 
 export const Face: React.FC<FaceProps> = ({
   state,
   theme,
-  onClick,
-  onDoubleClick,
+  speechAmplitude = 0,
   isSpeaking = false,
-  isListening = false,
+  acknowledgmentNonce = 0,
+  presenterGazeBias = { x: 0, y: 0 },
+  onSingleTap,
+  onInterruptSpeaking,
 }) => {
-  const [isBlinking, setIsBlinking] = useState(false);
-  const [isDoubleBlinking, setIsDoubleBlinking] = useState(false);
-  const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
+  const gradId = useId().replace(/:/g, '');
+  const faceContainerRef = useRef<HTMLDivElement | null>(null);
+
   const [reducedMotion, setReducedMotion] = useState(false);
-  const [speakingPhase, setSpeakingPhase] = useState(0);
-  const [saccadeOffset, setSaccadeOffset] = useState({ x: 0, y: 0 });
+  const [acknowledging, setAcknowledging] = useState(false);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -35,131 +41,193 @@ export const Face: React.FC<FaceProps> = ({
     return () => mediaQuery.removeEventListener('change', handler);
   }, []);
 
-  // Cursor position tracking for responsive gaze effect
   useEffect(() => {
-    if (reducedMotion || state === 'sleeping') return;
-    const handleMouseMove = (e: MouseEvent) => {
-      const x = (e.clientX / window.innerWidth - 0.5) * 20;
-      const y = (e.clientY / window.innerHeight - 0.5) * 16;
-      setMousePos({ x, y });
-    };
-    window.addEventListener('mousemove', handleMouseMove);
-    return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, [reducedMotion, state]);
+    if (acknowledgmentNonce <= 0) return;
+    setAcknowledging(true);
+    const id = setTimeout(() => setAcknowledging(false), 580);
+    return () => clearTimeout(id);
+  }, [acknowledgmentNonce]);
 
-  // Saccade animation for idle or listening state
-  useEffect(() => {
-    if (reducedMotion || (state !== 'idle' && state !== 'listening')) {
-      setSaccadeOffset({ x: 0, y: 0 });
-      return;
-    }
+  const {
+    mousePos,
+    proximity,
+    isPressing,
+    handlePointerDown,
+    handlePointerUpOrCancel,
+  } = useFaceInteractionController({
+    faceContainerRef,
+    state,
+    reducedMotion,
+    onSingleTap,
+    onInterruptSpeaking,
+  });
 
-    let timeoutId: NodeJS.Timeout;
-    const triggerSaccade = () => {
-      const newX = (Math.random() - 0.5) * 8;
-      const newY = (Math.random() - 0.5) * 6;
-      setSaccadeOffset({ x: newX, y: newY });
+  const {
+    blinkingActive,
+    autonomousGaze,
+    nodOffsetY,
+    speakingPhase,
+    mouthOpenness,
+    containerMotionClass,
+    stateConfig,
+  } = useFaceAnimationController({
+    state,
+    isSpeaking,
+    speechAmplitude,
+    reducedMotion,
+  });
 
-      const nextTime = Math.random() * 2500 + 2000;
-      timeoutId = setTimeout(triggerSaccade, nextTime);
-    };
+  const effectiveProximity = state === 'idle' ? proximity : 0;
 
-    const initialDelay = Math.random() * 1500 + 1000;
-    timeoutId = setTimeout(triggerSaccade, initialDelay);
+  // Cursor gaze only contributes when state === 'idle' (never interferes with listening, thinking, or speaking)
+  const cursorFactor = stateConfig.allowCursorTracking
+    ? stateConfig.followIntensity * (1 + effectiveProximity * 0.1)
+    : 0;
 
-    return () => clearTimeout(timeoutId);
-  }, [reducedMotion, state]);
+  const baseGazeX =
+    mousePos.x * cursorFactor +
+    stateConfig.fixedOffsetX +
+    autonomousGaze.x +
+    presenterGazeBias.x;
+  const baseGazeY =
+    mousePos.y * cursorFactor +
+    stateConfig.fixedOffsetY +
+    autonomousGaze.y +
+    presenterGazeBias.y;
 
-  // Natural blinking with variable timing
-  useEffect(() => {
-    if (reducedMotion) return;
+  const rigX = baseGazeX * stateConfig.headFollowScale;
+  const rigY = baseGazeY * stateConfig.headFollowScale + nodOffsetY;
 
-    let timeoutId: NodeJS.Timeout;
-    const triggerBlink = () => {
-      if (state === 'sleeping' || state === 'listening' || state === 'speaking' || state === 'thinking') return;
-      setIsBlinking(true);
-      setTimeout(() => {
-        setIsBlinking(false);
-        if (Math.random() < 0.3) {
-          setTimeout(() => {
-            setIsDoubleBlinking(true);
-            setTimeout(() => setIsDoubleBlinking(false), 120);
-          }, 140);
-        }
-      }, 130);
+  const surfaceGradientStops =
+    theme === 'dark'
+      ? ['#1F1F23', '#17171A', '#111113']
+      : ['#FFFFFF', '#FAFAFA', '#EFEFEF'];
 
-      const nextTime = Math.random() * 3200 + 3000;
-      timeoutId = setTimeout(triggerBlink, nextTime);
-    };
-
-    timeoutId = setTimeout(triggerBlink, 2000);
-    return () => clearTimeout(timeoutId);
-  }, [reducedMotion, state]);
-
-  // Speaking mouth articulation
-  useEffect(() => {
-    if (state !== 'speaking' && !isSpeaking) return;
-    if (reducedMotion) return;
-    const interval = setInterval(() => {
-      setSpeakingPhase((prev) => (prev + 1) % 4);
-    }, 160);
-    return () => clearInterval(interval);
-  }, [state, isSpeaking, reducedMotion]);
-
-  const isThinking = state === 'thinking';
-  const baseGazeX = isThinking ? Math.sin(Date.now() / 500) * 5 : mousePos.x;
-  const baseGazeY = isThinking ? -4 : mousePos.y;
-
-  const gazeX = baseGazeX + (state === 'idle' || state === 'listening' ? saccadeOffset.x : 0);
-  const gazeY = baseGazeY + (state === 'idle' || state === 'listening' ? saccadeOffset.y : 0);
-  const blinkingActive = isBlinking || isDoubleBlinking || state === 'sleeping';
-
-  const showAudioWave = isSpeaking || isListening || state === 'speaking' || state === 'listening';
+  const containerShadowClass =
+    theme === 'dark'
+      ? 'shadow-[0_24px_64px_-18px_rgba(0,0,0,0.75)]'
+      : 'shadow-[0_24px_60px_-20px_rgba(17,17,17,0.16),0_4px_16px_-4px_rgba(17,17,17,0.06)]';
 
   return (
     <div className="relative flex items-center justify-center">
-      {/* SVG-based audio wave ring indicating audio activity */}
-      {showAudioWave && !reducedMotion && (
-        <>
-          <div
-            className="absolute -inset-5 rounded-full border-2 border-zinc-400/30 dark:border-zinc-500/30 animate-ping pointer-events-none"
-            style={{ animationDuration: '2.5s' }}
-          />
-          <div
-            className="absolute -inset-10 rounded-full border border-dashed border-zinc-300/25 dark:border-zinc-600/25 animate-pulse pointer-events-none"
-            style={{ animationDuration: '1.8s' }}
-          />
-        </>
-      )}
-
       <div
-        onClick={onClick}
-        onDoubleClick={onDoubleClick}
-        className={`relative flex items-center justify-center cursor-pointer select-none transition-transform duration-700 w-[78vw] max-w-[400px] sm:w-[32vw] sm:max-w-[440px] aspect-square rounded-full bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-2xl overflow-hidden group ${
-          !reducedMotion ? 'animate-breath' : ''
-        }`}
+        ref={faceContainerRef}
+        role="button"
+        aria-label="Face AI interactive surface"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (state === 'speaking') onInterruptSpeaking?.();
+            else onSingleTap?.();
+          }
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUpOrCancel}
+        onPointerCancel={handlePointerUpOrCancel}
+        className={`relative flex items-center justify-center select-none aspect-square rounded-full border ${
+          state === 'listening'
+            ? 'border-[#647F9B]/75 dark:border-[#7894B2]/80'
+            : effectiveProximity > 0.35
+            ? 'border-[#111111]/20 dark:border-zinc-700'
+            : 'border-[#EAEAEA] dark:border-zinc-800'
+        } w-[72vw] max-w-[320px] sm:w-[360px] sm:max-w-[380px] lg:w-[410px] lg:max-w-[420px] ${containerShadowClass} cursor-pointer overflow-hidden transition-[border-color,box-shadow,transform] duration-300 ${
+          isPressing ? 'scale-[0.988]' : ''
+        } ${containerMotionClass}`}
+        style={{ touchAction: 'manipulation' }}
       >
-        {/* Thinking orbital motion */}
-        {isThinking && (
-          <div className="absolute inset-4 rounded-full border border-dashed border-zinc-300/40 dark:border-zinc-700/40 animate-spin pointer-events-none" style={{ animationDuration: '15s' }} />
-        )}
-
         <svg
           viewBox="0 0 400 400"
-          className="w-[88%] h-[88%] overflow-visible"
+          className="w-full h-full overflow-visible"
+          aria-hidden="true"
         >
+          <defs>
+            <radialGradient id={`face-surface-${gradId}`} cx="38%" cy="32%" r="72%">
+              <stop offset="0%" stopColor={surfaceGradientStops[0]} />
+              <stop offset="65%" stopColor={surfaceGradientStops[1]} />
+              <stop offset="100%" stopColor={surfaceGradientStops[2]} />
+            </radialGradient>
+            <linearGradient id={`face-rim-${gradId}`} x1="0" y1="0" x2="0" y2="1">
+              <stop
+                offset="0%"
+                stopColor="#FFFFFF"
+                stopOpacity={theme === 'dark' ? '0.07' : '0.9'}
+              />
+              <stop offset="85%" stopColor="#000000" stopOpacity="0" />
+              <stop
+                offset="100%"
+                stopColor="#000000"
+                stopOpacity={theme === 'dark' ? '0.28' : '0.04'}
+              />
+            </linearGradient>
+          </defs>
+
+          <circle
+            data-face-part="surface"
+            cx="200"
+            cy="200"
+            r="200"
+            fill={`url(#face-surface-${gradId})`}
+          />
+          <circle
+            cx="200"
+            cy="200"
+            r="198"
+            fill="none"
+            stroke={`url(#face-rim-${gradId})`}
+            strokeWidth="3"
+          />
+
           <g
-            transform={`translate(${gazeX * 0.4}, ${gazeY * 0.4})`}
-            style={{ willChange: 'transform', transition: 'transform 0.15s cubic-bezier(0.16, 1, 0.3, 1)' }}
+            transform={`translate(${rigX}, ${rigY})`}
+            style={{
+              willChange: 'transform',
+              transition: reducedMotion
+                ? 'none'
+                : `transform ${Math.max(160, stateConfig.transitionMs + 40)}ms cubic-bezier(0.16, 1, 0.3, 1)`,
+            }}
           >
-            {/* Left Eye */}
-            <Eye side="left" state={state} theme={theme} gazeX={gazeX} gazeY={gazeY} isBlinking={blinkingActive} />
+            <Eyebrows
+              state={state}
+              theme={theme}
+              reducedMotion={reducedMotion}
+              acknowledging={acknowledging}
+              proximity={effectiveProximity}
+            />
 
-            {/* Right Eye */}
-            <Eye side="right" state={state} theme={theme} gazeX={gazeX} gazeY={gazeY} isBlinking={blinkingActive} />
+            <Eye
+              side="left"
+              state={state}
+              theme={theme}
+              gazeX={baseGazeX}
+              gazeY={baseGazeY}
+              gazeRangeScale={stateConfig.maxRangeScale}
+              gazeTransitionMs={stateConfig.transitionMs}
+              isBlinking={blinkingActive}
+              reducedMotion={reducedMotion}
+              proximity={effectiveProximity}
+            />
 
-            {/* Mouth */}
-            <Mouth state={state} theme={theme} speakingPhase={speakingPhase} />
+            <Eye
+              side="right"
+              state={state}
+              theme={theme}
+              gazeX={baseGazeX}
+              gazeY={baseGazeY}
+              gazeRangeScale={stateConfig.maxRangeScale}
+              gazeTransitionMs={stateConfig.transitionMs}
+              isBlinking={blinkingActive}
+              reducedMotion={reducedMotion}
+              proximity={effectiveProximity}
+            />
+
+            <Mouth
+              state={state}
+              theme={theme}
+              speakingPhase={speakingPhase}
+              mouthOpenness={mouthOpenness}
+              reducedMotion={reducedMotion}
+            />
           </g>
         </svg>
       </div>

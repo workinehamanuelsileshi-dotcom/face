@@ -1,98 +1,183 @@
 import React from 'react';
-import { FaceState, Theme } from '../types';
+import { CommunicationState, Theme } from '../types';
 
 interface EyeProps {
   side: 'left' | 'right';
-  state: FaceState;
+  state: CommunicationState;
   theme: Theme;
   gazeX: number;
   gazeY: number;
+  gazeRangeScale?: number;
+  gazeTransitionMs?: number;
   isBlinking: boolean;
+  reducedMotion?: boolean;
+  proximity?: number;
 }
 
-export const Eye: React.FC<EyeProps> = ({ side, state, theme, gazeX, gazeY, isBlinking }) => {
-  const elementColor = theme === 'dark' ? '#F4F4F5' : '#09090B';
-  const contrastColor = theme === 'dark' ? '#121212' : '#FFFFFF';
+export const Eye: React.FC<EyeProps> = ({
+  side,
+  state,
+  theme,
+  gazeX,
+  gazeY,
+  gazeRangeScale = 0.85,
+  gazeTransitionMs = 150,
+  isBlinking,
+  reducedMotion = false,
+  proximity = 0,
+}) => {
+  // Preserve signature monochromatic eye palette and clean surface contrast
+  const elementColor = theme === 'dark' ? '#F5F5F5' : '#111111';
+  const pupilHighlightColor = theme === 'dark' ? '#141416' : '#FFFFFF';
+  const eyelidMaskColor = theme === 'dark' ? '#161618' : '#FCFCFC';
 
-  const isSleeping = state === 'sleeping';
-  const isHappy = state === 'happy';
-  const isCurious = state === 'curious';
-  const isConfused = state === 'confused';
-  const isSurprised = state === 'surprised';
-  const isConcerned = state === 'concerned';
   const isListening = state === 'listening';
+  const isThinking = state === 'thinking';
+  const isUnderstanding = state === 'understanding';
+  const isSpeaking = state === 'speaking';
 
-  const rx = isCurious ? 32 : isSurprised ? 36 : isConfused ? 28 : 30;
-  const ry = isCurious ? 46 : isSurprised ? 50 : isConfused ? 35 : 44;
+  // Preserve exact classic circular Face oval eye proportions
+  const baseRx = 29;
+  const baseRy = 42;
 
-  const cx = side === 'left' ? 135 : 265;
+  let stateRxFactor = 1;
+  let stateRyFactor = 1;
+
+  if (isListening) {
+    // Slightly more open and attentive
+    stateRxFactor = 1.03;
+    stateRyFactor = 1.05;
+  } else if (isThinking) {
+    // Subtly narrowed thoughtful concentration
+    stateRxFactor = 0.99;
+    stateRyFactor = 0.94;
+  } else if (isUnderstanding) {
+    // Gentle receptive soften
+    stateRxFactor = 1.01;
+    stateRyFactor = 0.97;
+  } else if (isSpeaking) {
+    stateRxFactor = 1.01;
+    stateRyFactor = 1.02;
+  }
+
+  const proximityLift =
+    state === 'idle' ? 1 + Math.max(0, Math.min(1, proximity)) * 0.02 : 1;
+
+  const rx = baseRx * stateRxFactor * proximityLift;
+  const ry = baseRy * stateRyFactor * proximityLift;
+
+  const cx = side === 'left' ? 136 : 264;
   const cy = 175;
 
-  const rotation = isConfused ? (side === 'left' ? -12 : 15) : 0;
+  // Clamped subtle pupil motion cleanly inside eye contour
+  const maxOffsetX = rx * 0.4 * gazeRangeScale;
+  const maxOffsetY = ry * 0.36 * gazeRangeScale;
+  const clampedGazeX = Math.max(-maxOffsetX, Math.min(maxOffsetX, gazeX * 0.62));
+  const clampedGazeY = Math.max(-maxOffsetY, Math.min(maxOffsetY, gazeY * 0.56));
 
-  // Responsive gaze pupil clamping inside the eye oval
-  const maxOffsetX = rx * 0.45;
-  const maxOffsetY = ry * 0.45;
-  const clampedGazeX = Math.max(-maxOffsetX, Math.min(maxOffsetX, gazeX * 0.45));
-  const clampedGazeY = Math.max(-maxOffsetY, Math.min(maxOffsetY, gazeY * 0.45));
+  const pupilRadius = 6.2;
+  const highlightRadius = 2.6 + (state === 'idle' ? proximity * 0.25 : 0);
+
+  // Subtle upper & lower eyelid geometry strictly across the 5 communication states
+  const upperLidPath = isThinking
+    ? `M ${cx - rx - 4} ${cy - ry * 0.68} Q ${cx} ${cy - ry * 0.46} ${cx + rx + 4} ${cy - ry * 0.68} L ${cx + rx + 4} ${cy - ry - 12} L ${cx - rx - 4} ${cy - ry - 12} Z`
+    : isListening
+    ? `M ${cx - rx - 4} ${cy - ry * 0.98} Q ${cx} ${cy - ry * 1.12} ${cx + rx + 4} ${cy - ry * 0.98} L ${cx + rx + 4} ${cy - ry - 12} L ${cx - rx - 4} ${cy - ry - 12} Z`
+    : isUnderstanding
+    ? `M ${cx - rx - 4} ${cy - ry * 0.8} Q ${cx} ${cy - ry * 0.94} ${cx + rx + 4} ${cy - ry * 0.8} L ${cx + rx + 4} ${cy - ry - 12} L ${cx - rx - 4} ${cy - ry - 12} Z`
+    : `M ${cx - rx - 4} ${cy - ry * 0.88} Q ${cx} ${cy - ry * 1.02} ${cx + rx + 4} ${cy - ry * 0.88} L ${cx + rx + 4} ${cy - ry - 12} L ${cx - rx - 4} ${cy - ry - 12} Z`;
+
+  const lowerLidPath = isUnderstanding
+    ? `M ${cx - rx - 4} ${cy + ry * 0.72} Q ${cx} ${cy + ry * 0.56} ${cx + rx + 4} ${cy + ry * 0.72} L ${cx + rx + 4} ${cy + ry + 14} L ${cx - rx - 4} ${cy + ry + 14} Z`
+    : isThinking
+    ? `M ${cx - rx - 4} ${cy + ry * 0.8} Q ${cx} ${cy + ry * 0.68} ${cx + rx + 4} ${cy + ry * 0.8} L ${cx + rx + 4} ${cy + ry + 14} L ${cx - rx - 4} ${cy + ry + 14} Z`
+    : `M ${cx - rx - 4} ${cy + ry * 0.95} Q ${cx} ${cy + ry * 1.06} ${cx + rx + 4} ${cy + ry * 0.95} L ${cx + rx + 4} ${cy + ry + 14} L ${cx - rx - 4} ${cy + ry + 14} Z`;
+
+  const transitionTiming = reducedMotion
+    ? 'none'
+    : '0.24s cubic-bezier(0.16, 1, 0.3, 1)';
 
   return (
-    <g
-      transform={`rotate(${rotation} ${cx} ${cy})`}
-      style={{ willChange: 'transform', transition: 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)' }}
-    >
-      {/* Eye base oval */}
-      <ellipse
-        cx={cx}
-        cy={cy}
-        rx={rx}
-        ry={isSleeping ? 3 : ry}
-        fill={elementColor}
-        style={{ willChange: 'transform, rx, ry', transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)' }}
-      />
-
-      {/* Pupil / Gaze responsive shift clamped inside oval */}
-      {!isSleeping && !isBlinking && (
-        <circle
-          cx={cx + clampedGazeX}
-          cy={cy + clampedGazeY}
-          r="6.5"
-          fill={contrastColor}
-          style={{ willChange: 'cx, cy', transition: 'cx 0.08s ease-out, cy 0.08s ease-out' }}
-        />
-      )}
-
-      {/* Happy closed-eye crescent arc */}
-      {isHappy && !isSleeping && (
-        <path
-          d={`M ${cx - 32} ${cy} Q ${cx} ${cy + 40} ${cx + 32} ${cy}`}
-          fill="none"
-          stroke={contrastColor}
-          strokeWidth="7"
-          strokeLinecap="round"
-        />
-      )}
-
-      {/* Eyelid articulation */}
-      <path
-        d={
-          isSleeping
-            ? `M ${cx - 32} ${cy} Q ${cx} ${cy + 10} ${cx + 32} ${cy}`
+    <g data-face-part={`${side}-eye`}>
+      <g
+        style={{
+          transform: `scaleY(${isBlinking ? 0.08 : 1})`,
+          transformOrigin: `${cx}px ${cy}px`,
+          willChange: 'transform',
+          transition: reducedMotion
+            ? 'none'
             : isBlinking
-            ? `M ${cx - 32} ${cy} Q ${cx} ${cy + 22} ${cx + 32} ${cy}`
-            : isConcerned
-            ? `M ${cx - 32} ${cy - 25} Q ${cx} ${cy + 8} ${cx + 32} ${cy - 25}`
-            : isConfused
-            ? side === 'left'
-              ? `M ${cx - 32} ${cy - 18} Q ${cx} ${cy + 12} ${cx + 32} ${cy - 8}`
-              : `M ${cx - 32} ${cy - 8} Q ${cx} ${cy + 12} ${cx + 32} ${cy - 18}`
-            : isListening
-            ? `M ${cx - 32} ${cy - 38} Q ${cx} ${cy - 48} ${cx + 32} ${cy - 38}`
-            : `M ${cx - 32} ${cy - 33} Q ${cx} ${cy - 41} ${cx + 32} ${cy - 33}`
-        }
-        fill={contrastColor}
-        style={{ willChange: 'd', transition: 'd 0.15s cubic-bezier(0.16, 1, 0.3, 1)' }}
-      />
+            ? 'transform 0.075s cubic-bezier(0.4, 0, 0.2, 1)'
+            : 'transform 0.14s cubic-bezier(0.16, 1, 0.3, 1)',
+        }}
+      >
+        <ellipse
+          cx={cx}
+          cy={cy}
+          rx={rx}
+          ry={ry}
+          fill={elementColor}
+          style={{
+            willChange: 'rx, ry',
+            transition: reducedMotion
+              ? 'none'
+              : `rx ${transitionTiming}, ry ${transitionTiming}`,
+          }}
+        />
+
+        {!isBlinking && (
+          <g
+            data-face-part={`${side}-pupil`}
+            style={{
+              transform: `translate3d(${clampedGazeX}px, ${clampedGazeY}px, 0)`,
+              willChange: 'transform',
+              transition: reducedMotion
+                ? 'none'
+                : `transform ${gazeTransitionMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+            }}
+          >
+            <circle
+              cx={cx}
+              cy={cy}
+              r={pupilRadius}
+              fill={pupilHighlightColor}
+              opacity={0.92}
+            />
+            <circle
+              data-face-part={`${side}-highlight`}
+              cx={cx - pupilRadius * 0.95}
+              cy={cy - pupilRadius * 0.95}
+              r={highlightRadius}
+              fill={pupilHighlightColor}
+              opacity={0.44 + (state === 'idle' ? proximity * 0.14 : 0.06)}
+            />
+          </g>
+        )}
+
+        {!isBlinking && (
+          <path
+            data-face-part={`${side}-upper-eyelid`}
+            d={upperLidPath}
+            fill={eyelidMaskColor}
+            style={{
+              willChange: 'd',
+              transition: reducedMotion ? 'none' : `d ${transitionTiming}`,
+            }}
+          />
+        )}
+
+        {!isBlinking && (
+          <path
+            data-face-part={`${side}-lower-eyelid`}
+            d={lowerLidPath}
+            fill={eyelidMaskColor}
+            style={{
+              willChange: 'd',
+              transition: reducedMotion ? 'none' : `d ${transitionTiming}`,
+            }}
+          />
+        )}
+      </g>
     </g>
   );
 };

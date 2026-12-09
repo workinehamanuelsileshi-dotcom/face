@@ -1,72 +1,70 @@
 import React from 'react';
-import { FaceState, Theme } from '../types';
+import { CommunicationState, Theme } from '../types';
 
 interface MouthProps {
-  state: FaceState;
+  state: CommunicationState;
   theme: Theme;
   speakingPhase: number;
+  mouthOpenness?: number;
+  reducedMotion?: boolean;
 }
 
-export const Mouth: React.FC<MouthProps> = ({ state, theme, speakingPhase }) => {
-  const elementColor = theme === 'dark' ? '#F4F4F5' : '#09090B';
-
-  const isSleeping = state === 'sleeping';
-  const isSpeaking = state === 'speaking';
-  const isHappy = state === 'happy';
-  const isCurious = state === 'curious';
-  const isConfused = state === 'confused';
-  const isSurprised = state === 'surprised';
-  const isConcerned = state === 'concerned';
-  const isListening = state === 'listening';
-  const isThinking = state === 'thinking';
+export const Mouth: React.FC<MouthProps> = ({
+  state,
+  theme,
+  speakingPhase,
+  mouthOpenness = 0,
+  reducedMotion = false,
+}) => {
+  const elementColor = theme === 'dark' ? '#F5F5F5' : '#111111';
 
   const getMouthPath = () => {
-    if (isSleeping) {
-      return "M 172 296 Q 200 300 228 296";
+    if (state === 'speaking') {
+      const widthShapes = [21, 17, 25, 16, 23];
+      const baseHalfW = widthShapes[speakingPhase % widthShapes.length];
+      const amp = Math.max(0.08, Math.min(1, mouthOpenness));
+      const halfW = baseHalfW + amp * 4.5;
+      const topY = 288 - amp * 2.5;
+      const bottomDepth = 299 + amp * 36;
+      const innerLidY = 292 + amp * 14;
+      return `M ${200 - halfW} ${topY} Q 200 ${bottomDepth} ${200 + halfW} ${topY} Q 200 ${innerLidY} ${200 - halfW} ${topY}`;
     }
-    if (isSpeaking) {
-      switch (speakingPhase) {
-        case 0:
-          return "M 176 284 Q 200 342 224 284 Q 200 314 176 284";
-        case 1:
-          return "M 182 290 Q 200 324 218 290 Q 200 306 182 290";
-        case 2:
-          return "M 172 280 Q 200 348 228 280 Q 200 320 172 280";
-        default:
-          return "M 178 288 Q 200 332 222 288 Q 200 310 178 288";
-      }
+
+    if (state === 'listening') {
+      return 'M 174 291 Q 200 308 226 291';
     }
-    if (isHappy || state === 'idle') {
-      return "M 158 286 Q 200 338 242 286";
+
+    if (state === 'thinking') {
+      return 'M 177 294 Q 200 299 223 294';
     }
-    if (isCurious) {
-      return "M 176 292 Q 200 322 224 292";
+
+    if (state === 'understanding') {
+      return 'M 168 289 Q 200 318 232 289';
     }
-    if (isConfused) {
-      return "M 166 298 Q 186 280 206 312 Q 216 292 226 298";
-    }
-    if (isSurprised) {
-      return "M 178 278 A 18 24 0 1 1 222 278 A 18 24 0 1 1 178 278";
-    }
-    if (isConcerned) {
-      return "M 166 306 Q 200 280 234 306";
-    }
-    if (isListening || isThinking) {
-      return "M 172 294 Q 200 308 228 294";
-    }
-    return "M 158 286 Q 200 338 242 286";
+
+    // Idle: calm, composed neutral curve
+    return 'M 166 289 Q 200 315 234 289';
   };
 
+  const isFilledShape = state === 'speaking';
+
   return (
-    <g style={{ willChange: 'transform' }}>
+    <g data-face-part="mouth" style={{ willChange: 'transform' }}>
       <path
         d={getMouthPath()}
-        fill={isSurprised || isSpeaking ? elementColor : 'none'}
+        fill={isFilledShape ? elementColor : 'none'}
         stroke={elementColor}
-        strokeWidth={isSurprised || isSpeaking ? "2" : "6"}
+        strokeWidth={isFilledShape ? 2 : 5.6}
         strokeLinecap="round"
         strokeLinejoin="round"
-        style={{ willChange: 'd, fill, stroke', transition: 'd 0.16s cubic-bezier(0.16, 1, 0.3, 1)' }}
+        style={{
+          willChange: 'd, fill',
+          transition: reducedMotion
+            ? 'none'
+            : isFilledShape
+            ? 'd 0.085s linear'
+            : 'd 0.22s cubic-bezier(0.16, 1, 0.3, 1)',
+        }}
       />
     </g>
   );

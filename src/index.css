@@ -9,13 +9,21 @@
 
 @keyframes breath {
   0%, 100% {
-    transform: scaleY(1) translateY(0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
-  50% {
-    transform: scaleY(1.025) translateY(-3px);
+  45% {
+    transform: translate3d(0, -2.5px, 0) scale(1.012);
   }
 }
 
 .animate-breath {
-  animation: breath 5s ease-in-out infinite;
+  animation: breath 5.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-breath {
+    animation: none;
+    will-change: auto;
+  }
 }

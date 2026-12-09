@@ -1,165 +1,116 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Face } from './components/Face';
-import { IntelligenceCard } from './components/IntelligenceCard';
-import { ControlCenterButton } from './components/ControlCenterButton';
-import { ControlCenterPanel } from './components/ControlCenterPanel';
-import { ThoughtBubbles } from './components/ThoughtBubbles';
-import {
-  FaceState,
-  Theme,
-  Message,
-  IntelligenceEvent,
-  UserProfile,
-  MemoryItem,
-  ConnectedTool,
-  Settings,
-  AgentTask,
-} from './types';
-import { auth, loginWithGoogle, logoutUser, db } from './firebase';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import { doc, getDoc, setDoc, collection, getDocs, addDoc, deleteDoc } from 'firebase/firestore';
-import { LogIn, LogOut, ShieldCheck, Mic, MicOff, Send } from 'lucide-react';
+import { SpatialPresentationStage } from './components/SpatialPresentationStage';
+import { InteractionDock } from './components/InteractionDock';
+import { useFaceController } from './controllers/useFaceController';
+import { useVoiceInteractionController } from './controllers/VoiceInteractionController';
+import { useAdaptiveInteractionController } from './controllers/AdaptiveInteractionController';
+import { loadStoredSettings, saveStoredSettings } from './utils/storage';
+import { Settings, Theme } from './types';
+import { AlertTriangle, Moon, Sun, Volume2, VolumeX, X } from 'lucide-react';
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = localStorage.getItem('face_ai_theme');
     if (saved === 'dark' || saved === 'light') return saved;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+      ? 'dark'
+      : 'light';
   });
 
-  const [faceState, setFaceState] = useState<FaceState>('happy');
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: '1',
-      role: 'assistant',
-      content: "Hello! I am your Personal AI Companion powered by Gemini.",
-      timestamp: Date.now(),
-      expression: 'happy',
-    },
-  ]);
-
-  const [isVoiceActive, setIsVoiceActive] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const recognitionRef = useRef<any>(null);
-  const isSpeakingRef = useRef(false);
-
-  const [isControlCenterOpen, setIsControlCenterOpen] = useState(false);
-  const [inputText, setInputText] = useState('');
-
-  const handleSendMessage = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!inputText.trim()) return;
-    const text = inputText;
-    setInputText('');
-    handleUserSpeech(text);
-  };
-
-  // User Profile
-  const [userProfile, setUserProfile] = useState<UserProfile>({
-    name: 'Guest User',
-    email: '',
-    role: 'Systems Architect',
-    goals: ['Ship production AI agents', 'Automate daily research'],
-    projects: ['FACE AI OS', 'Distributed Runtime'],
-    language: 'English (US)',
-  });
-
-  // Memory Items
-  const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([
-    { id: '1', category: 'Preferences', fact: 'Prefers concise architectural summaries', timestamp: Date.now() - 86400000 },
-    { id: '2', category: 'Workflow', fact: 'Uses TypeScript and React daily', timestamp: Date.now() - 172800000 },
-  ]);
-
-  // Connected Tools
-  const [connectedTools, setConnectedTools] = useState<ConnectedTool[]>([
-    { id: 'search', name: 'Web Research Engine', description: 'Real-time web search and knowledge retrieval', connected: true, permission: 'read-only' },
-    { id: 'calendar', name: 'Google Calendar', description: 'Schedule planning and event synchronization', connected: false, permission: 'sensitive' },
-    { id: 'email', name: 'Secure Email API', description: 'Drafting and dispatching communication', connected: false, permission: 'sensitive' },
-    { id: 'storage', name: 'Cloud Storage', description: 'File indexing and document management', connected: true, permission: 'read-only' },
-    { id: 'github', name: 'Developer GitHub', description: 'Repository inspection and PR automation', connected: true, permission: 'reversible' },
-  ]);
-
-  // Agent Tasks
-  const [agentTasks, setAgentTasks] = useState<AgentTask[]>([
-    {
-      id: 'task-init',
-      request: 'Initialize Gemini Brain & Firebase Sync',
-      status: 'completed',
-      steps: ['Connected to Gemini 3.8 Flash', 'Verified Firestore security rules', 'Loaded agent profile'],
-      toolCalls: [],
-      result: 'System fully operational.',
-      timestamp: Date.now() - 3600000,
-      permissionLevel: 'read-only',
-    },
-  ]);
-
-  // Settings
-  const [settings, setSettings] = useState<Settings>({
-    voiceSpeed: 1.0,
-    autoListen: true,
-    sleepTimeout: 60,
-    selectedVoiceURI: '',
-    soundEffects: true,
-    notificationsEnabled: true,
-    privacyMode: false,
-  });
-
-  // Intelligence Cards & History
-  const [activeCards, setActiveCards] = useState<IntelligenceEvent[]>([]);
-  const [intelligenceHistory, setIntelligenceHistory] = useState<IntelligenceEvent[]>([
-    {
-      id: 'init-1',
-      title: 'Gemini Brain Active',
-      description: 'Connected to server-side Gemini AI engine with structured JSON reasoning.',
-      category: 'integration',
-      position: 'upper-right',
-      timestamp: Date.now() - 3600000,
-    },
-  ]);
-
-  // Firebase Auth State Observer
+  const [reducedMotion, setReducedMotion] = useState(false);
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setCurrentUser(user);
-      if (user) {
-        setUserProfile((prev) => ({
-          ...prev,
-          name: user.displayName || prev.name,
-          email: user.email || prev.email,
-        }));
-
-        // Load Firestore user data if available
-        try {
-          const userDocRef = doc(db, 'users', user.uid);
-          const userSnap = await getDoc(userDocRef);
-          if (userSnap.exists()) {
-            const data = userSnap.data();
-            if (data.profile) setUserProfile(data.profile);
-          } else {
-            await setDoc(userDocRef, { profile: { name: user.displayName, email: user.email, role: 'Architect' } });
-          }
-
-          // Load memories
-          const memCol = collection(db, 'users', user.uid, 'memories');
-          const memSnap = await getDocs(memCol);
-          if (!memSnap.empty) {
-            const mems: MemoryItem[] = memSnap.docs.map((d) => ({ id: d.id, ...d.data() } as MemoryItem));
-            setMemoryItems(mems);
-          }
-        } catch (e: any) {
-          if (e?.code === 'permission-denied') {
-            console.warn('Firestore permissions notice: Ensure user is authenticated and rules match blueprint.');
-          } else {
-            console.error('Firestore sync error:', e);
-          }
-        }
-      }
-    });
-    return () => unsubscribe();
+    const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mediaQuery.matches);
+    const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mediaQuery.addEventListener('change', handler);
+    return () => mediaQuery.removeEventListener('change', handler);
   }, []);
 
-  // Sync theme
+  const [settings, setSettings] = useState<Settings>(() => loadStoredSettings());
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const {
+    faceState,
+    acknowledgmentNonce,
+    statusLabel,
+    errorMessage,
+    sendEvent,
+    triggerAcknowledgment,
+    clearError,
+  } = useFaceController();
+
+  const [inputText, setInputText] = useState('');
+
+  const submitUserInputRef = useRef<(transcript: string) => Promise<void>>(
+    async () => {}
+  );
+  const setVoiceErrorCaptionRef = useRef<(msg: string) => void>(() => {});
+
+  const handleVoiceTranscriptReady = useCallback((transcript: string) => {
+    void submitUserInputRef.current(transcript);
+  }, []);
+
+  const handleVoiceUserFinishedSpeaking = useCallback(() => {
+    sendEvent('AI_UNDERSTOOD');
+  }, [sendEvent]);
+
+  const handleVoiceError = useCallback((message: string) => {
+    setVoiceErrorCaptionRef.current(message);
+  }, []);
+
+  const {
+    isVoiceActive,
+    isRecordingAudio,
+    isSpeaking,
+    interimTranscript,
+    speechAmplitude,
+    startListening,
+    stopListening,
+    toggleMic,
+    speakText,
+    stopSpeaking,
+    abortRecognition,
+  } = useVoiceInteractionController({
+    settings: {
+      voiceSpeed: settings.voiceSpeed,
+      voiceVolume: settings.voiceVolume,
+      autoListen: settings.autoListen,
+      aiVoiceName: settings.aiVoiceName,
+      voiceOutputEnabled: settings.voiceOutputEnabled,
+    },
+    onTranscriptReady: handleVoiceTranscriptReady,
+    onUserFinishedSpeaking: handleVoiceUserFinishedSpeaking,
+    onStateEvent: sendEvent,
+    onVoiceError: handleVoiceError,
+  });
+
+  const adaptive = useAdaptiveInteractionController({
+    faceState,
+    isSpeaking,
+    voiceName: settings.aiVoiceName,
+    voiceOutputEnabled: settings.voiceOutputEnabled,
+    autoListen: settings.autoListen,
+    isVoiceActive,
+    reducedMotion,
+    sendEvent,
+    clearError,
+    speakText,
+    stopSpeaking,
+    abortRecognition,
+    startListening,
+  });
+
+  submitUserInputRef.current = adaptive.submitUserInput;
+  setVoiceErrorCaptionRef.current = useCallback(
+    (msg: string) => adaptive.setLiveCaption({ role: 'error', text: msg }),
+    [adaptive]
+  );
+
+  useEffect(() => {
+    saveStoredSettings(settings);
+  }, [settings]);
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -174,460 +125,189 @@ export default function App() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   }, []);
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.key === 't' || e.key === 'T') && !(e.target instanceof HTMLInputElement)) {
-        toggleTheme();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [toggleTheme]);
-
-  const addIntelligenceEvent = useCallback((title: string, description: string, category: IntelligenceEvent['category']) => {
-    const positions: IntelligenceEvent['position'][] = ['upper-left', 'upper-right', 'lower-left', 'lower-right'];
-    const randomPos = positions[Math.floor(Math.random() * positions.length)];
-
-    const newEvent: IntelligenceEvent = {
-      id: Date.now().toString(),
-      title,
-      description,
-      category,
-      position: randomPos,
-      timestamp: Date.now(),
-    };
-
-    setActiveCards((prev) => {
-      if (prev.some((c) => c.position === randomPos)) return prev;
-      return [...prev, newEvent];
-    });
-
-    setIntelligenceHistory((prev) => [newEvent, ...prev]);
-  }, []);
-
-  const handleDismissCard = (id: string) => {
-    setActiveCards((prev) => prev.filter((c) => c.id !== id));
+  const handleToggleMic = (e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    toggleMic();
   };
 
-  const handleOpenCardDetails = (_event: IntelligenceEvent) => {
-    setIsControlCenterOpen(true);
+  const handleSendMessage = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!inputText.trim() || adaptive.isProcessing) return;
+    const text = inputText;
+    setInputText('');
+    void adaptive.submitUserInput(text);
   };
 
-  const speakText = useCallback((text: string, onEnded?: () => void) => {
-    if (!('speechSynthesis' in window)) {
-      onEnded?.();
+  const handleFaceSingleTap = useCallback(() => {
+    if (isSpeaking) {
+      stopSpeaking(true);
       return;
     }
-
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = settings.voiceSpeed;
-    utterance.pitch = 1.0;
-
-    const voices = window.speechSynthesis.getVoices();
-    const naturalVoice = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Samantha') || v.name.includes('Daniel') || v.name.includes('Karen'))) || voices.find(v => v.lang.startsWith('en'));
-    if (naturalVoice) {
-      utterance.voice = naturalVoice;
-    }
-
-    utterance.onstart = () => {
-      isSpeakingRef.current = true;
-      setIsSpeaking(true);
-      setFaceState('speaking');
-    };
-
-    utterance.onend = () => {
-      isSpeakingRef.current = false;
-      setIsSpeaking(false);
-      setFaceState('listening');
-      onEnded?.();
-    };
-
-    utterance.onerror = () => {
-      isSpeakingRef.current = false;
-      setIsSpeaking(false);
-      setFaceState('idle');
-      onEnded?.();
-    };
-
-    window.speechSynthesis.speak(utterance);
-  }, [settings.voiceSpeed]);
-
-  // Structured AI Message Execution via /api/assistant/message
-  const handleUserSpeech = useCallback(async (transcript: string) => {
-    if (!transcript.trim()) return;
-
-    if (isSpeakingRef.current) {
-      window.speechSynthesis.cancel();
-      isSpeakingRef.current = false;
-    }
-
-    const userMessage: Message = {
-      id: Date.now().toString(),
-      role: 'user',
-      content: transcript,
-      timestamp: Date.now(),
-    };
-
-    const newMessages = [...messages, userMessage];
-    setMessages(newMessages);
-    setFaceState('thinking');
-
-    const newTaskId = Date.now().toString();
-    const newTask: AgentTask = {
-      id: newTaskId,
-      request: transcript,
-      status: 'running',
-      steps: ['Sending to Gemini Brain', 'Processing structured response'],
-      toolCalls: [],
-      timestamp: Date.now(),
-      permissionLevel: 'read-only',
-    };
-    setAgentTasks((prev) => [newTask, ...prev]);
-
-    try {
-      const res = await fetch('/api/assistant/message', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: newMessages,
-          userContext: { profile: userProfile, memories: memoryItems },
-        }),
-      });
-
-      const contentType = res.headers.get('content-type');
-      if (!contentType || !contentType.includes('application/json')) {
-        const text = await res.text();
-        throw new Error(text.startsWith('<!doctype') ? 'Server returned an HTML error page (check backend logs or API key).' : text || 'Server returned invalid response.');
-      }
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to process assistant message');
-      }
-
-      const emotion = (data.emotion as FaceState) || 'happy';
-      setFaceState(emotion);
-
-      const assistantMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
-        content: data.response,
-        timestamp: Date.now(),
-        expression: emotion,
-        toolCalls: data.toolCalls,
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
-
-      setAgentTasks((prev) =>
-        prev.map((t) =>
-          t.id === newTaskId
-            ? {
-                ...t,
-                status: 'completed',
-                steps: [...t.steps, 'Structured reasoning verified', 'Response generated'],
-                toolCalls: data.toolCalls || [],
-                result: data.response,
-              }
-            : t
-        )
-      );
-
-      if (data.intelligence_card && data.intelligence_card.title) {
-        addIntelligenceEvent(
-          data.intelligence_card.title,
-          data.intelligence_card.description || data.response.slice(0, 80),
-          data.intelligence_card.category || 'insight'
-        );
-      } else if (data.toolCalls && data.toolCalls.length > 0) {
-        addIntelligenceEvent(
-          'Tool Execution Complete',
-          `Gemini successfully invoked ${data.toolCalls.length} tool(s).`,
-          'integration'
-        );
-      }
-
-      speakText(data.response, () => {
-        if (isVoiceActive && settings.autoListen) {
-          startListening();
-        }
-      });
-    } catch (err: any) {
-      console.error('Assistant error:', err);
-      setFaceState('concerned');
-      setAgentTasks((prev) =>
-        prev.map((t) => (t.id === newTaskId ? { ...t, status: 'failed', result: err.message } : t))
-      );
-      speakText("I encountered a connection issue with the Gemini AI engine.", () => {
-        if (isVoiceActive && settings.autoListen) startListening();
-      });
-    }
-  }, [messages, userProfile, memoryItems, speakText, isVoiceActive, settings.autoListen, addIntelligenceEvent]);
-
-  const startListening = useCallback(() => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      setFaceState('idle');
+    if (isVoiceActive || isRecordingAudio) {
+      stopListening();
       return;
     }
-
-    try {
-      if (recognitionRef.current) {
-        recognitionRef.current.abort();
-      }
-
-      const recognition = new SpeechRecognition();
-      recognitionRef.current = recognition;
-      recognition.continuous = false;
-      recognition.interimResults = false;
-      recognition.lang = 'en-US';
-
-      recognition.onstart = () => {
-        setIsVoiceActive(true);
-        setFaceState('listening');
-      };
-
-      recognition.onresult = (event: any) => {
-        const transcript = event.results[0][0].transcript;
-        if (transcript) {
-          handleUserSpeech(transcript);
-        }
-      };
-
-      recognition.onerror = (event: any) => {
-        console.warn('Speech recognition event:', event.error);
-        if (event.error === 'not-allowed') {
-          setIsVoiceActive(false);
-          setFaceState('concerned');
-        }
-      };
-
-      recognition.onend = () => {
-        if (isVoiceActive && !isSpeakingRef.current) {
-          try {
-            recognition.start();
-          } catch (e) {
-            // ignore
-          }
-        }
-      };
-
-      recognition.start();
-    } catch (e) {
-      console.error('Recognition start error:', e);
+    if (!adaptive.isProcessing) {
+      triggerAcknowledgment();
     }
-  }, [handleUserSpeech, isVoiceActive]);
+  }, [
+    adaptive.isProcessing,
+    isRecordingAudio,
+    isSpeaking,
+    isVoiceActive,
+    stopListening,
+    stopSpeaking,
+    triggerAcknowledgment,
+  ]);
 
-  const handleScreenClick = () => {
-    if (!isVoiceActive) {
-      setIsVoiceActive(true);
-      setFaceState('listening');
-      startListening();
-      if (messages.length === 1) {
-        speakText(messages[0].content, () => {
-          startListening();
-        });
-      }
-    } else {
-      if (faceState === 'sleeping') {
-        setFaceState('happy');
-        startListening();
-      }
+  const handleFaceInterruptSpeaking = useCallback(() => {
+    if (isSpeaking) {
+      stopSpeaking(true);
     }
-  };
+  }, [isSpeaking, stopSpeaking]);
 
-  const handleGoogleLogin = async () => {
-    try {
-      await loginWithGoogle();
-      addIntelligenceEvent('Google Sign-In Successful', 'Authenticated securely via Firebase Auth.', 'insight');
-    } catch (e: any) {
-      console.error('Login error:', e);
-    }
-  };
-
-  const handleGoogleLogout = async () => {
-    try {
-      await logoutUser();
-      setCurrentUser(null);
-    } catch (e: any) {
-      console.error('Logout error:', e);
-    }
-  };
+  const displayCaptionText =
+    interimTranscript || adaptive.liveCaption?.text || errorMessage;
+  const isCaptionError =
+    !interimTranscript &&
+    (adaptive.liveCaption?.role === 'error' || Boolean(errorMessage));
 
   return (
-    <div
-      onClick={handleScreenClick}
-      onDoubleClick={toggleTheme}
-      className="fixed inset-0 w-screen h-screen flex items-center justify-center bg-[#FBFBFA] dark:bg-[#121212] overflow-hidden select-none transition-colors duration-500 cursor-pointer"
-      title="Click anywhere to activate voice or wake up. Double-click to toggle theme."
-    >
-      {/* Top Left Firebase Auth Badge */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="absolute top-6 left-6 z-40 flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-white/80 dark:bg-zinc-900/85 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-800/80 shadow-md text-xs font-medium text-zinc-800 dark:text-zinc-200"
-      >
-        {currentUser ? (
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-500" />
-            <span className="truncate max-w-[120px]">{currentUser.displayName || currentUser.email}</span>
-            <button
-              onClick={handleGoogleLogout}
-              className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 transition-colors"
-              title="Sign Out"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={handleGoogleLogin}
-            className="flex items-center gap-1.5 hover:opacity-80 transition-opacity"
-          >
-            <LogIn className="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
-            <span>Sign in with Google</span>
-          </button>
-        )}
-      </div>
+    <div className="min-h-dvh w-screen flex flex-col justify-between bg-[#F7F7F7] dark:bg-[#0D0D0F] text-[#111111] dark:text-zinc-100 overflow-x-hidden transition-colors duration-300">
+      {/* Minimal Header */}
+      <header className="w-full px-6 sm:px-8 pt-5 pb-2 flex items-center justify-between shrink-0">
+        <span className="text-sm font-semibold tracking-tight text-[#111111] dark:text-zinc-100 whitespace-nowrap shrink-0">
+          Face AI
+        </span>
 
-      {/* Spontaneous Intelligence Cards */}
-      {activeCards.map((card) => (
-        <div key={card.id} onClick={(e) => e.stopPropagation()}>
-          <IntelligenceCard
-            event={card}
-            onDismiss={handleDismissCard}
-            onOpenDetails={handleOpenCardDetails}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              const nextEnabled = !settings.voiceOutputEnabled;
+              if (!nextEnabled) stopSpeaking(false);
+              setSettings((prev) => ({
+                ...prev,
+                voiceOutputEnabled: nextEnabled,
+              }));
+            }}
+            aria-label={
+              settings.voiceOutputEnabled
+                ? 'Mute voice output'
+                : 'Enable voice output'
+            }
+            title={settings.voiceOutputEnabled ? 'Voice on' : 'Voice muted'}
+            className="h-9 w-9 rounded-xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800 text-[#111111] dark:text-zinc-200 hover:bg-[#EAEAEA]/50 dark:hover:bg-zinc-800 transition-colors flex items-center justify-center"
+          >
+            {settings.voiceOutputEnabled ? (
+              <Volume2 className="w-4 h-4" />
+            ) : (
+              <VolumeX className="w-4 h-4 text-[#A6A6A6]" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            title="Toggle theme"
+            className="h-9 w-9 rounded-xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800 text-[#111111] dark:text-zinc-200 hover:bg-[#EAEAEA]/50 dark:hover:bg-zinc-800 transition-colors flex items-center justify-center"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4" />
+            ) : (
+              <Moon className="w-4 h-4" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Adaptive Primary Stage: Seamless transition between Companion Mode and Spatial Intelligence Presentation */}
+      <SpatialPresentationStage
+        mode={adaptive.mode}
+        theme={theme}
+        faceState={faceState}
+        statusLabel={statusLabel}
+        speechAmplitude={speechAmplitude}
+        isSpeaking={isSpeaking}
+        acknowledgmentNonce={acknowledgmentNonce}
+        reducedMotion={reducedMotion}
+        isFetchingResearch={adaptive.isFetchingResearch}
+        camera={adaptive.camera}
+        presenterGazeBias={adaptive.presenterGazeBias}
+        presenterPosture={adaptive.presenterPosture}
+        activePresentation={adaptive.activePresentation}
+        activeView={adaptive.activeView}
+        selectedCardId={adaptive.selectedCardId}
+        expandedCardId={adaptive.expandedCardId}
+        selectedChartPoint={adaptive.selectedChartPoint}
+        isPausedForReading={adaptive.isPausedForReading}
+        onFaceSingleTap={handleFaceSingleTap}
+        onFaceInterruptSpeaking={handleFaceInterruptSpeaking}
+        onSelectView={adaptive.selectView}
+        onStepSection={adaptive.stepSection}
+        onSelectCard={adaptive.selectCard}
+        onToggleExpandCard={adaptive.toggleExpandCard}
+        onSelectChartPoint={adaptive.selectChartPoint}
+        onAskAboutSelection={adaptive.askAboutSelection}
+        onPauseOrResume={adaptive.pauseReadingOrResume}
+        onClosePresentation={adaptive.closePresentation}
+      />
+
+      {/* Essential Interaction Controls */}
+      <footer className="w-full px-4 sm:px-6 pb-6 pt-2 shrink-0 relative z-20">
+        <div
+          className={`mx-auto space-y-3 transition-all duration-300 ${
+            adaptive.mode === 'intelligence'
+              ? 'max-w-[640px]'
+              : 'max-w-[500px]'
+          }`}
+        >
+          {displayCaptionText && (
+            <div className="flex items-start justify-between gap-3 px-4 py-2.5 rounded-2xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                {isCaptionError && (
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#111111] dark:text-zinc-200 shrink-0 mt-0.5" />
+                )}
+                <p
+                  className={`text-xs leading-relaxed select-text ${
+                    interimTranscript
+                      ? 'text-[#647F9B] dark:text-[#7894B2]'
+                      : isCaptionError
+                      ? 'text-[#111111] dark:text-zinc-200'
+                      : 'text-[#4A4A4F] dark:text-zinc-300'
+                  }`}
+                >
+                  {displayCaptionText}
+                </p>
+              </div>
+              {!interimTranscript && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    adaptive.setLiveCaption(null);
+                    clearError();
+                  }}
+                  aria-label="Dismiss caption"
+                  className="p-1 text-[#A6A6A6] hover:text-[#111111] dark:hover:text-zinc-200 transition-colors shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          <InteractionDock
+            inputText={inputText}
+            onInputChange={setInputText}
+            onSubmit={handleSendMessage}
+            isProcessing={adaptive.isProcessing}
+            isVoiceActive={isVoiceActive}
+            isRecordingAudio={isRecordingAudio}
+            onToggleMic={handleToggleMic}
           />
         </div>
-      ))}
-
-      {/* Central Circular Face with Thought Bubbles */}
-      <div className="relative flex items-center justify-center">
-        <ThoughtBubbles isThinking={faceState === 'thinking'} />
-        <Face
-          state={faceState}
-          theme={theme}
-          onClick={handleScreenClick}
-          onDoubleClick={toggleTheme}
-          isSpeaking={isSpeaking}
-          isListening={isVoiceActive}
-        />
-      </div>
-
-      {/* Floating Control Center Button */}
-      <div onClick={(e) => e.stopPropagation()}>
-        <ControlCenterButton
-          onClick={() => setIsControlCenterOpen(true)}
-          unreadCount={activeCards.length}
-        />
-      </div>
-
-      {/* Control Center Panel */}
-      <div onClick={(e) => e.stopPropagation()}>
-        <ControlCenterPanel
-          isOpen={isControlCenterOpen}
-          onClose={() => setIsControlCenterOpen(false)}
-          userProfile={userProfile}
-          onUpdateProfile={async (p) => {
-            setUserProfile(p);
-            if (currentUser) {
-              try {
-                await setDoc(doc(db, 'users', currentUser.uid), { profile: p }, { merge: true });
-              } catch (e) {
-                console.error('Failed to sync profile to Firestore:', e);
-              }
-            }
-          }}
-          memoryItems={memoryItems}
-          onAddMemory={async (fact) => {
-            const newMem: MemoryItem = { id: Date.now().toString(), category: 'General', fact, timestamp: Date.now() };
-            setMemoryItems((prev) => [...prev, newMem]);
-            if (currentUser) {
-              try {
-                await addDoc(collection(db, 'users', currentUser.uid, 'memories'), newMem);
-              } catch (e) {
-                console.error('Failed to save memory to Firestore:', e);
-              }
-            }
-          }}
-          onDeleteMemory={async (id) => {
-            setMemoryItems((prev) => prev.filter((m) => m.id !== id));
-            if (currentUser) {
-              try {
-                await deleteDoc(doc(db, 'users', currentUser.uid, 'memories', id));
-              } catch (e) {
-                console.error('Failed to delete memory from Firestore:', e);
-              }
-            }
-          }}
-          connectedTools={connectedTools}
-          onToggleTool={async (id) => {
-            try {
-              const res = await fetch(`/api/integrations/${id}/toggle`, { method: 'POST' });
-              const data = await res.json();
-              if (res.ok) {
-                setConnectedTools(data);
-                addIntelligenceEvent('Integration Updated', `Integration state toggled for ${id}.`, 'integration');
-              }
-            } catch (e) {
-              console.error('Toggle integration error:', e);
-            }
-          }}
-          settings={settings}
-          onUpdateSettings={(s) => setSettings((prev) => ({ ...prev, ...s }))}
-          intelligenceHistory={intelligenceHistory}
-          onClearHistory={() => setIntelligenceHistory([])}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          agentTasks={agentTasks}
-        />
-      </div>
-
-      {/* Floating Chat / Voice Input Bar */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="absolute bottom-6 left-1/2 -translate-x-1/2 z-40 w-[92%] max-w-[480px] flex items-center gap-2 p-2 rounded-2xl bg-white/90 dark:bg-zinc-900/90 backdrop-blur-2xl border border-zinc-200/80 dark:border-zinc-800/80 shadow-2xl"
-      >
-        <button
-          type="button"
-          onClick={() => {
-            if (isVoiceActive) {
-              setIsVoiceActive(false);
-              setFaceState('idle');
-              if (recognitionRef.current) recognitionRef.current.abort();
-            } else {
-              setIsVoiceActive(true);
-              startListening();
-            }
-          }}
-          className={`p-2.5 rounded-xl transition-all ${
-            isVoiceActive
-              ? 'bg-rose-500 text-white animate-pulse shadow-md shadow-rose-500/30'
-              : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
-          }`}
-          title={isVoiceActive ? 'Stop Microphone' : 'Start Microphone'}
-        >
-          {isVoiceActive ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-        </button>
-
-        <form onSubmit={handleSendMessage} className="flex-1 flex items-center gap-2">
-          <input
-            type="text"
-            value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            placeholder={isVoiceActive ? 'Listening to voice...' : 'Type a message or ask anything...'}
-            className="w-full bg-transparent text-sm text-zinc-800 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none px-2"
-          />
-          <button
-            type="submit"
-            disabled={!inputText.trim()}
-            className="p-2.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-            title="Send Message"
-          >
-            <Send className="w-4 h-4" />
-          </button>
-        </form>
-      </div>
+      </footer>
     </div>
   );
 }

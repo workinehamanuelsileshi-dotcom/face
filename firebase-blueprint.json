@@ -1,16 +1,23 @@
 {
   "entities": {
     "userProfile": {
-      "title": "User Profile",
-      "description": "User profile information and agent preferences",
+      "title": "User Document",
+      "description": "User profile, companion customization, and saved items",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "maxLength": 100 },
-        "email": { "type": "string", "format": "email", "maxLength": 100 },
-        "role": { "type": "string", "maxLength": 100 },
-        "language": { "type": "string", "maxLength": 50 }
-      },
-      "required": ["name", "email"]
+        "profile": {
+          "type": "object",
+          "description": "User profile details (name, email, role, goals, projects, language)"
+        },
+        "customization": {
+          "type": "object",
+          "description": "Face appearance, personality, identity config, and voice preferences"
+        },
+        "savedItems": {
+          "type": "array",
+          "description": "Bounded list of saved notes, tasks, and reminders"
+        }
+      }
     },
     "memoryItem": {
       "title": "Memory Item",
@@ -36,12 +43,30 @@
         "userId": { "type": "string", "maxLength": 128 }
       },
       "required": ["request", "status", "timestamp", "userId"]
+    },
+    "publicFace": {
+      "title": "Public Face Identity",
+      "description": "Opt-in shareable public Face AI identity without PII, conversations, or memories",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "faceName": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "tagline": { "type": "string", "maxLength": 140 },
+        "personality": { "type": "string", "enum": ["calm", "playful", "energetic", "professional", "curious"] },
+        "personalityTraits": { "type": "object" },
+        "appearance": { "type": "object" },
+        "aiVoiceName": { "type": "string", "enum": ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"] },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "isPublished": { "type": "boolean" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["ownerId", "faceName", "tagline", "personality", "personalityTraits", "appearance", "aiVoiceName", "theme", "isPublished", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": "userProfile",
-      "description": "User profile document"
+      "description": "User profile, customization, and saved items document"
     },
     "/users/{userId}/memories/{memoryId}": {
       "schema": "memoryItem",
@@ -50,6 +75,10 @@
     "/users/{userId}/tasks/{taskId}": {
       "schema": "agentTask",
       "description": "User agent tasks collection"
+    },
+    "/publicFaces/{faceId}": {
+      "schema": "publicFace",
+      "description": "Publicly shareable Face AI identities for share links and Discovery"
     }
   }
 }

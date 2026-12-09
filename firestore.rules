@@ -1,30 +1,170 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-    function isSignedIn() {
-      return request.auth != null;
-    }
-    function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
-    }
-
     match /{document=**} {
       allow read, write: if false;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfileMap(p) {
+      return p is map
+        && p.keys().hasAll(['name', 'email'])
+        && p.keys().hasOnly(['name', 'email', 'role', 'goals', 'projects', 'language', 'avatarUrl'])
+        && p.name is string && p.name.size() <= 100
+        && p.email is string && p.email.size() <= 100
+        && (!('role' in p) || (p.role is string && p.role.size() <= 100))
+        && (!('language' in p) || (p.language is string && p.language.size() <= 50))
+        && (!('avatarUrl' in p) || (p.avatarUrl is string && p.avatarUrl.size() <= 500))
+        && (!('goals' in p) || (p.goals is list && p.goals.size() <= 25))
+        && (!('projects' in p) || (p.projects is list && p.projects.size() <= 25));
+    }
+
+    function isValidUserDoc(data) {
+      return data is map
+        && data.keys().hasOnly(['profile', 'customization', 'savedItems'])
+        && (!('profile' in data) || isValidUserProfileMap(data.profile))
+        && (!('customization' in data) || (data.customization is map && data.customization.keys().size() <= 25))
+        && (!('savedItems' in data) || (data.savedItems is list && data.savedItems.size() <= 100));
+    }
+
+    function isValidMemoryItem(data) {
+      return data is map
+        && data.keys().hasAll(['category', 'fact', 'timestamp', 'userId'])
+        && data.keys().hasOnly(['category', 'fact', 'timestamp', 'userId'])
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 50
+        && data.fact is string && data.fact.size() >= 1 && data.fact.size() <= 500
+        && data.timestamp is number
+        && data.userId == request.auth.uid;
+    }
+
+    function isValidAgentTask(data) {
+      return data is map
+        && data.keys().hasAll(['request', 'status', 'timestamp', 'userId'])
+        && data.keys().hasOnly(['request', 'status', 'result', 'timestamp', 'userId'])
+        && data.request is string && data.request.size() >= 1 && data.request.size() <= 500
+        && data.status in ['pending', 'running', 'awaiting_approval', 'completed', 'failed', 'cancelled']
+        && (!('result' in data) || (data.result is string && data.result.size() <= 2000))
+        && data.timestamp is number
+        && data.userId == request.auth.uid;
+    }
+
+    function isValidTraits(t) {
+      return t is map
+        && t.keys().hasAll(['energy', 'humor', 'expressiveness', 'proactiveness', 'conversationStyle', 'responseLength'])
+        && t.keys().hasOnly(['energy', 'humor', 'expressiveness', 'proactiveness', 'conversationStyle', 'responseLength'])
+        && t.energy is number && t.energy >= 0 && t.energy <= 100
+        && t.humor is number && t.humor >= 0 && t.humor <= 100
+        && t.expressiveness is number && t.expressiveness >= 0 && t.expressiveness <= 100
+        && t.proactiveness is number && t.proactiveness >= 0 && t.proactiveness <= 100
+        && t.conversationStyle in ['balanced', 'warm', 'concise', 'analytical', 'playful']
+        && t.responseLength in ['short', 'medium', 'detailed'];
+    }
+
+    function isValidAppearance(a) {
+      return a is map
+        && a.keys().hasAll(['eyeShape', 'eyeSize', 'eyeSpacing', 'eyebrowStyle', 'mouthStyle', 'faceProportion', 'surfaceFinish'])
+        && a.keys().hasOnly(['eyeShape', 'eyeSize', 'eyeSpacing', 'eyebrowStyle', 'mouthStyle', 'faceProportion', 'surfaceFinish'])
+        && a.eyeShape in ['oval', 'round', 'almond', 'minimal']
+        && a.eyeSize is number && a.eyeSize >= 0.8 && a.eyeSize <= 1.25
+        && a.eyeSpacing is number && a.eyeSpacing >= 0.85 && a.eyeSpacing <= 1.15
+        && a.eyebrowStyle in ['natural', 'minimal', 'arched', 'bold']
+        && a.mouthStyle in ['classic', 'soft', 'expressive', 'minimal']
+        && a.faceProportion in ['balanced', 'compact', 'wide']
+        && a.surfaceFinish in ['porcelain', 'matte', 'sculpted'];
+    }
+
+    function isValidPublicFace(data, faceId) {
+      return data is map
+        && data.keys().hasAll([
+          'ownerId',
+          'faceName',
+          'tagline',
+          'personality',
+          'personalityTraits',
+          'appearance',
+          'aiVoiceName',
+          'theme',
+          'isPublished',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'faceName',
+          'tagline',
+          'personality',
+          'personalityTraits',
+          'appearance',
+          'aiVoiceName',
+          'theme',
+          'isPublished',
+          'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && faceId == request.auth.uid
+        && data.faceName is string && data.faceName.size() >= 1 && data.faceName.size() <= 48
+        && data.tagline is string && data.tagline.size() <= 140
+        && data.personality in ['calm', 'playful', 'energetic', 'professional', 'curious']
+        && isValidTraits(data.personalityTraits)
+        && isValidAppearance(data.appearance)
+        && data.aiVoiceName in ['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']
+        && data.theme in ['light', 'dark']
+        && data.isPublished is bool
+        && data.updatedAt is number;
+    }
+
     match /users/{userId} {
-      allow read, write: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidUserDoc(incoming());
+      allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidUserDoc(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['profile', 'customization', 'savedItems']);
+      allow delete: if isVerified() && isOwner(userId) && isValidId(userId);
 
       match /memories/{memoryId} {
-        allow read, write: if isOwner(userId) && isValidId(memoryId);
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(memoryId) && isValidMemoryItem(incoming());
+        allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(memoryId) && isValidMemoryItem(incoming()) && incoming().userId == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'fact', 'timestamp']);
+        allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(memoryId);
       }
 
       match /tasks/{taskId} {
-        allow read, write: if isOwner(userId) && isValidId(taskId);
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(taskId) && isValidAgentTask(incoming());
+        allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(taskId) && isValidAgentTask(incoming()) && incoming().userId == existing().userId && !(existing().status in ['completed', 'failed', 'cancelled']) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'result', 'timestamp']);
+        allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(taskId);
       }
+    }
+
+    match /publicFaces/{faceId} {
+      allow get: if isValidId(faceId) && (existing().isPublished == true || isOwner(existing().ownerId));
+      allow list: if resource.data.isPublished == true || (isSignedIn() && resource.data.ownerId == request.auth.uid);
+      allow create: if isVerified() && isValidId(faceId) && isValidPublicFace(incoming(), faceId);
+      allow update: if isVerified() && isValidId(faceId) && isOwner(existing().ownerId) && incoming().ownerId == existing().ownerId && isValidPublicFace(incoming(), faceId) && incoming().diff(existing()).affectedKeys().hasOnly(['faceName', 'tagline', 'personality', 'personalityTraits', 'appearance', 'aiVoiceName', 'theme', 'isPublished', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(faceId) && isOwner(existing().ownerId);
     }
   }
 }

@@ -1,0 +1,93 @@
+import { useCallback, useState } from 'react';
+import {
+  IntentClassificationResult,
+  Message,
+  PresentationContextSnapshot,
+  PresentationPayload,
+} from '../types';
+
+export interface AssistantTurnResponse {
+  response: string;
+  mode: 'companion' | 'intelligence';
+  presentationAction?: 'open' | 'update' | 'close' | 'focus_card' | 'switch_view' | 'keep';
+  presentation?: PresentationPayload | null;
+  focusCardId?: string | null;
+  targetView?: PresentationPayload['activeView'] | null;
+  audioBase64?: string | null;
+  modelUsed?: string;
+}
+
+export function useRealWorldDataController() {
+  const [isFetchingResearch, setIsFetchingResearch] = useState(false);
+  const [researchNotice, setResearchNotice] = useState<string | null>(null);
+
+  const sendAssistantTurn = useCallback(
+    async (params: {
+      sessionId: string;
+      messages: Message[];
+      voiceName: string;
+      intent: IntentClassificationResult;
+      presentationContext: PresentationContextSnapshot;
+      signal?: AbortSignal;
+    }): Promise<AssistantTurnResponse> => {
+      const { sessionId, messages, voiceName, intent, presentationContext, signal } =
+        params;
+
+      if (intent.requiresRealWorldResearch) {
+        setIsFetchingResearch(true);
+      }
+      setResearchNotice(null);
+
+      try {
+        const res = await fetch('/api/assistant/message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            sessionId,
+            userId: 'default',
+            messages,
+            includeAudio: false,
+            voiceName,
+            intentHint: intent,
+            presentationContext,
+          }),
+        });
+
+        const contentType = res.headers.get('content-type');
+        if (!contentType || !contentType.includes('application/json')) {
+          throw new Error('Unexpected server response.');
+        }
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Unable to process request.');
+        }
+
+        if (data.presentation?.dataStatus?.notice) {
+          setResearchNotice(data.presentation.dataStatus.notice);
+        }
+
+        return {
+          response: data.response,
+          mode: data.mode === 'intelligence' ? 'intelligence' : 'companion',
+          presentationAction: data.presentationAction || 'keep',
+          presentation: data.presentation || null,
+          focusCardId: data.focusCardId || null,
+          targetView: data.targetView || null,
+          audioBase64: data.audioBase64 || null,
+          modelUsed: data.modelUsed,
+        };
+      } finally {
+        setIsFetchingResearch(false);
+      }
+    },
+    []
+  );
+
+  return {
+    isFetchingResearch,
+    researchNotice,
+    sendAssistantTurn,
+  };
+}
