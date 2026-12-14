@@ -1,5 +1,7 @@
 import { useCallback, useState } from 'react';
 import {
+  AttachmentPayload,
+  ExplanationDepth,
   IntentClassificationResult,
   Message,
   PresentationContextSnapshot,
@@ -28,10 +30,22 @@ export function useRealWorldDataController() {
       voiceName: string;
       intent: IntentClassificationResult;
       presentationContext: PresentationContextSnapshot;
+      attachment?: AttachmentPayload | null;
+      explainerMode?: boolean;
+      explanationDepth?: ExplanationDepth;
       signal?: AbortSignal;
     }): Promise<AssistantTurnResponse> => {
-      const { sessionId, messages, voiceName, intent, presentationContext, signal } =
-        params;
+      const {
+        sessionId,
+        messages,
+        voiceName,
+        intent,
+        presentationContext,
+        attachment,
+        explainerMode,
+        explanationDepth,
+        signal,
+      } = params;
 
       if (intent.requiresRealWorldResearch) {
         setIsFetchingResearch(true);
@@ -51,6 +65,9 @@ export function useRealWorldDataController() {
             voiceName,
             intentHint: intent,
             presentationContext,
+            attachment: attachment || null,
+            explainerMode: Boolean(explainerMode),
+            explanationDepth: explanationDepth || 'standard',
           }),
         });
 

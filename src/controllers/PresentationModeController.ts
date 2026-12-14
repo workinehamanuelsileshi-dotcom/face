@@ -108,6 +108,78 @@ export function usePresentationModeController() {
     [activePresentation, activeView]
   );
 
+  const patchPresentationMetadata = useCallback(
+    (
+      metadata: Array<{
+        url: string;
+        imageUrl?: string;
+        publisher?: string;
+        publishedDate?: string;
+      }>
+    ) => {
+      if (!metadata || metadata.length === 0) return;
+      const byUrl = new Map(metadata.map((m) => [m.url, m]));
+
+      setActivePresentation((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+
+        const nextNews = prev.news?.map((item) => {
+          const hit = item.url ? byUrl.get(item.url) : undefined;
+          if (!hit) return item;
+          const nextImageUrl = item.imageUrl || hit.imageUrl;
+          const nextPublisher =
+            item.publisher === 'News' || !item.publisher
+              ? hit.publisher || item.publisher
+              : item.publisher;
+          const nextDate = item.publishedDate || hit.publishedDate;
+          if (
+            nextImageUrl !== item.imageUrl ||
+            nextPublisher !== item.publisher ||
+            nextDate !== item.publishedDate
+          ) {
+            changed = true;
+            return {
+              ...item,
+              ...(nextImageUrl ? { imageUrl: nextImageUrl } : {}),
+              ...(nextPublisher ? { publisher: nextPublisher } : {}),
+              ...(nextDate ? { publishedDate: nextDate } : {}),
+            };
+          }
+          return item;
+        });
+
+        const nextSources = prev.sources.map((src) => {
+          const hit = byUrl.get(src.url);
+          if (!hit) return src;
+          const nextPublisher = src.publisher || hit.publisher;
+          const nextDate = src.publishedDate || hit.publishedDate;
+          if (nextPublisher !== src.publisher || nextDate !== src.publishedDate) {
+            changed = true;
+            return {
+              ...src,
+              ...(nextPublisher ? { publisher: nextPublisher } : {}),
+              ...(nextDate ? { publishedDate: nextDate } : {}),
+            };
+          }
+          return src;
+        });
+
+        if (!changed) return prev;
+        return {
+          ...prev,
+          ...(nextNews ? { news: nextNews } : {}),
+          sources: nextSources,
+        };
+      });
+    },
+    []
+  );
+
+  const setSavedSpaceId = useCallback((savedSpaceId: string) => {
+    setActivePresentation((prev) => (prev ? { ...prev, savedSpaceId } : prev));
+  }, []);
+
   return {
     mode,
     activePresentation,
@@ -124,5 +196,7 @@ export function usePresentationModeController() {
     toggleExpandCard,
     selectChartPoint,
     stepSection,
+    patchPresentationMetadata,
+    setSavedSpaceId,
   };
 }

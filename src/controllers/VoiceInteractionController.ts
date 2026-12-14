@@ -21,6 +21,12 @@ interface UseVoiceInteractionOptions {
   onVoiceError: (message: string) => void;
 }
 
+interface QueuedSentenceItem {
+  text: string;
+  index: number;
+  audioPromise: Promise<string | null>;
+}
+
 /**
  * Extracts a lightweight 50Hz RMS amplitude envelope directly from base64 PCM WAV bytes
  * so speaking mouth animation synchronizes accurately with generated speech playback.
@@ -118,6 +124,18 @@ export function useVoiceInteractionController({
   const envelopeRafRef = useRef<number | null>(null);
   const lastStateRef = useRef<CommunicationState>('idle');
 
+  // Progressive sentence-level streaming TTS queue state
+  const speechGenIdRef = useRef(0);
+  const sentenceQueueRef = useRef<QueuedSentenceItem[]>([]);
+  const queueSentenceCounterRef = useRef(0);
+  const queueDrainingRef = useRef(false);
+  const streamEndedRef = useRef(true);
+  const streamOnEndedRef = useRef<(() => void) | undefined>(undefined);
+  const streamOnSentenceStartRef = useRef<
+    ((index: number, sentence: string) => void) | undefined
+  >(undefined);
+  const ttsAbortControllersRef = useRef<Set<AbortController>>(new Set());
+
   const stopEnvelopeSync = useCallback(() => {
     if (envelopeRafRef.current !== null) {
       cancelAnimationFrame(envelopeRafRef.current);
@@ -133,8 +151,19 @@ export function useVoiceInteractionController({
     }
   }, [settings.voiceVolume, settings.voiceSpeed]);
 
+  const abortAllPendingTts = useCallback(() => {
+    for (const ctrl of ttsAbortControllersRef.current) {
+      try {
+        ctrl.abort();
+      } catch {}
+    }
+    ttsAbortControllersRef.current.clear();
+  }, []);
+
   useEffect(() => {
     return () => {
+      speechGenIdRef.current++;
+      abortAllPendingTts();
       stopEnvelopeSync();
       if (currentAudioRef.current) {
         try {
@@ -145,11 +174,20 @@ export function useVoiceInteractionController({
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [stopEnvelopeSync]);
+  }, [abortAllPendingTts, stopEnvelopeSync]);
 
   const stopSpeaking = useCallback(
     (fromInterrupt: boolean = false) => {
+      speechGenIdRef.current++;
+      sentenceQueueRef.current = [];
+      queueSentenceCounterRef.current = 0;
+      queueDrainingRef.current = false;
+      streamEndedRef.current = true;
+      streamOnEndedRef.current = undefined;
+      streamOnSentenceStartRef.current = undefined;
+      abortAllPendingTts();
       stopEnvelopeSync();
+
       if (currentAudioRef.current) {
         try {
           currentAudioRef.current.pause();
@@ -168,7 +206,253 @@ export function useVoiceInteractionController({
         onStateEvent('USER_INTERRUPTS');
       }
     },
+    [abortAllPendingTts, onStateEvent, stopEnvelopeSync]
+  );
+
+  const fetchTtsWav = useCallback(
+    async (text: string, genId: number): Promise<string | null> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5200);
+      ttsAbortControllersRef.current.add(controller);
+
+      try {
+        const ttsRes = await fetch('/api/assistant/speak', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text,
+            voiceName: settingsRef.current.aiVoiceName || 'Kore',
+            emotion: 'idle',
+          }),
+        });
+        if (genId !== speechGenIdRef.current || !ttsRes.ok) return null;
+        const ttsData = await ttsRes.json();
+        return ttsData.audioBase64 || null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timeoutId);
+        ttsAbortControllersRef.current.delete(controller);
+      }
+    },
+    []
+  );
+
+  const playSingleSegment = useCallback(
+    async (text: string, base64Wav: string | null, genId: number): Promise<void> => {
+      if (genId !== speechGenIdRef.current || !settingsRef.current.voiceOutputEnabled) {
+        return;
+      }
+
+      const playBrowserSpeech = () =>
+        new Promise<void>((resolve) => {
+          if (genId !== speechGenIdRef.current || !('speechSynthesis' in window)) {
+            resolve();
+            return;
+          }
+          try {
+            window.speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = settingsRef.current.voiceSpeed;
+            utterance.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
+            utterance.pitch = 1.0;
+
+            const voices = window.speechSynthesis.getVoices();
+            const naturalVoice =
+              voices.find(
+                (v) =>
+                  v.lang.startsWith('en') &&
+                  (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Samantha'))
+              ) || voices.find((v) => v.lang.startsWith('en'));
+            if (naturalVoice) utterance.voice = naturalVoice;
+
+            let decayTimer: ReturnType<typeof setTimeout> | null = null;
+
+            utterance.onstart = () => {
+              if (genId !== speechGenIdRef.current) return;
+              if (!isSpeakingRef.current) {
+                isSpeakingRef.current = true;
+                setIsSpeaking(true);
+                onStateEvent('AI_STARTS_RESPONSE');
+              }
+              setSpeechAmplitude(0.45);
+            };
+
+            utterance.onboundary = () => {
+              if (genId !== speechGenIdRef.current) return;
+              setSpeechAmplitude(0.45 + Math.random() * 0.45);
+              if (decayTimer) clearTimeout(decayTimer);
+              decayTimer = setTimeout(() => {
+                if (isSpeakingRef.current && genId === speechGenIdRef.current) {
+                  setSpeechAmplitude(0.18);
+                }
+              }, 140);
+            };
+
+            utterance.onend = () => {
+              if (decayTimer) clearTimeout(decayTimer);
+              resolve();
+            };
+            utterance.onerror = () => {
+              if (decayTimer) clearTimeout(decayTimer);
+              resolve();
+            };
+
+            window.speechSynthesis.speak(utterance);
+          } catch {
+            resolve();
+          }
+        });
+
+      if (base64Wav) {
+        const envelope = buildWavAmplitudeEnvelope(base64Wav, 50);
+        const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
+        audio.playbackRate = settingsRef.current.voiceSpeed || 1.0;
+        audio.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
+        currentAudioRef.current = audio;
+
+        const startEnvelopeLoop = () => {
+          stopEnvelopeSync();
+          const step = () => {
+            if (
+              genId !== speechGenIdRef.current ||
+              !isSpeakingRef.current ||
+              !currentAudioRef.current
+            ) {
+              return;
+            }
+            if (envelope.length > 0) {
+              const idx = Math.min(
+                envelope.length - 1,
+                Math.max(0, Math.floor(currentAudioRef.current.currentTime * 50))
+              );
+              setSpeechAmplitude(envelope[idx]);
+            } else {
+              setSpeechAmplitude(0.35 + Math.sin(performance.now() * 0.015) * 0.2);
+            }
+            envelopeRafRef.current = requestAnimationFrame(step);
+          };
+          envelopeRafRef.current = requestAnimationFrame(step);
+        };
+
+        const played = await new Promise<boolean>((resolve) => {
+          audio.onplay = () => {
+            if (genId !== speechGenIdRef.current) {
+              audio.pause();
+              resolve(true);
+              return;
+            }
+            if (!isSpeakingRef.current) {
+              isSpeakingRef.current = true;
+              setIsSpeaking(true);
+              onStateEvent('AI_STARTS_RESPONSE');
+            }
+            startEnvelopeLoop();
+          };
+          audio.onended = () => {
+            if (currentAudioRef.current === audio) currentAudioRef.current = null;
+            resolve(true);
+          };
+          audio.onerror = () => {
+            if (currentAudioRef.current === audio) currentAudioRef.current = null;
+            resolve(false);
+          };
+          audio.play().catch(() => resolve(false));
+        });
+
+        if (played) return;
+      }
+
+      await playBrowserSpeech();
+    },
     [onStateEvent, stopEnvelopeSync]
+  );
+
+  const drainSentenceQueue = useCallback(
+    async (genId: number) => {
+      if (queueDrainingRef.current) return;
+      queueDrainingRef.current = true;
+
+      try {
+        while (genId === speechGenIdRef.current) {
+          const next = sentenceQueueRef.current.shift();
+          if (!next) {
+            if (streamEndedRef.current) break;
+            // Wait briefly for next streamed sentence chunk
+            await new Promise((r) => setTimeout(r, 40));
+            continue;
+          }
+
+          const wav = await next.audioPromise;
+          if (genId !== speechGenIdRef.current) break;
+          streamOnSentenceStartRef.current?.(next.index, next.text);
+          await playSingleSegment(next.text, wav, genId);
+        }
+      } finally {
+        if (genId === speechGenIdRef.current) {
+          queueDrainingRef.current = false;
+          stopEnvelopeSync();
+          isSpeakingRef.current = false;
+          setIsSpeaking(false);
+          if (isVoiceActiveRef.current) {
+            onStateEvent('USER_STARTS_VOICE');
+          } else {
+            onStateEvent('AI_FINISHES_RESPONSE');
+          }
+          const cb = streamOnEndedRef.current;
+          streamOnEndedRef.current = undefined;
+          streamOnSentenceStartRef.current = undefined;
+          cb?.();
+        }
+      }
+    },
+    [onStateEvent, playSingleSegment, stopEnvelopeSync]
+  );
+
+  const beginSpeechStream = useCallback(
+    (
+      onAllEnded?: () => void,
+      onSentenceStart?: (index: number, sentence: string) => void
+    ) => {
+      stopSpeaking(false);
+      const genId = ++speechGenIdRef.current;
+      sentenceQueueRef.current = [];
+      queueSentenceCounterRef.current = 0;
+      streamEndedRef.current = false;
+      streamOnEndedRef.current = onAllEnded;
+      streamOnSentenceStartRef.current = onSentenceStart;
+      return genId;
+    },
+    [stopSpeaking]
+  );
+
+  const enqueueSpeechSentence = useCallback(
+    (sentence: string, genId: number) => {
+      const clean = sentence.trim();
+      if (!clean || !settingsRef.current.voiceOutputEnabled) return;
+      if (genId !== speechGenIdRef.current) return;
+
+      const idx = queueSentenceCounterRef.current++;
+      const audioPromise = fetchTtsWav(clean, genId);
+      sentenceQueueRef.current.push({ text: clean, index: idx, audioPromise });
+      void drainSentenceQueue(genId);
+    },
+    [drainSentenceQueue, fetchTtsWav]
+  );
+
+  const finishSpeechStream = useCallback(
+    (genId: number) => {
+      if (genId !== speechGenIdRef.current) return;
+      streamEndedRef.current = true;
+      if (!queueDrainingRef.current && sentenceQueueRef.current.length === 0) {
+        const cb = streamOnEndedRef.current;
+        streamOnEndedRef.current = undefined;
+        streamOnSentenceStartRef.current = undefined;
+        cb?.();
+      }
+    },
+    []
   );
 
   const speakText = useCallback(
@@ -186,134 +470,26 @@ export function useVoiceInteractionController({
         return;
       }
 
-      const finishSpeaking = () => {
-        stopEnvelopeSync();
-        isSpeakingRef.current = false;
-        setIsSpeaking(false);
-        if (isVoiceActiveRef.current) {
-          onStateEvent('USER_STARTS_VOICE');
-        } else {
-          onStateEvent('AI_FINISHES_RESPONSE');
-        }
-        onEnded?.();
-      };
+      const genId = ++speechGenIdRef.current;
+      streamEndedRef.current = true;
+      streamOnEndedRef.current = onEnded;
 
-      const speakWithBrowserFallback = () => {
-        if (!('speechSynthesis' in window)) {
-          finishSpeaking();
-          return;
-        }
-        try {
-          window.speechSynthesis.cancel();
-          const utterance = new SpeechSynthesisUtterance(text);
-          utterance.rate = settingsRef.current.voiceSpeed;
-          utterance.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
-          utterance.pitch = 1.0;
-
-          const voices = window.speechSynthesis.getVoices();
-          const naturalVoice =
-            voices.find(
-              (v) =>
-                v.lang.startsWith('en') &&
-                (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Samantha'))
-            ) || voices.find((v) => v.lang.startsWith('en'));
-          if (naturalVoice) utterance.voice = naturalVoice;
-
-          let decayTimer: ReturnType<typeof setTimeout> | null = null;
-
-          utterance.onstart = () => {
-            isSpeakingRef.current = true;
-            setIsSpeaking(true);
-            setSpeechAmplitude(0.45);
-            onStateEvent('AI_STARTS_RESPONSE');
-          };
-
-          // Modulate amplitude organically on word boundaries when using browser SpeechSynthesis
-          utterance.onboundary = () => {
-            setSpeechAmplitude(0.45 + Math.random() * 0.45);
-            if (decayTimer) clearTimeout(decayTimer);
-            decayTimer = setTimeout(() => {
-              if (isSpeakingRef.current) setSpeechAmplitude(0.18);
-            }, 140);
-          };
-
-          utterance.onend = () => {
-            if (decayTimer) clearTimeout(decayTimer);
-            finishSpeaking();
-          };
-          utterance.onerror = () => {
-            if (decayTimer) clearTimeout(decayTimer);
-            finishSpeaking();
-          };
-
-          window.speechSynthesis.speak(utterance);
-        } catch {
-          finishSpeaking();
-        }
-      };
-
-      try {
-        let base64Wav = preloadedAudioBase64;
-        if (!base64Wav) {
-          const ttsRes = await fetch('/api/assistant/speak', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text,
-              voiceName: settingsRef.current.aiVoiceName || 'Kore',
-              emotion: 'idle',
-            }),
-          });
-          if (ttsRes.ok) {
-            const ttsData = await ttsRes.json();
-            base64Wav = ttsData.audioBase64;
-          }
-        }
-
-        if (base64Wav) {
-          const envelope = buildWavAmplitudeEnvelope(base64Wav, 50);
-          const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
-          audio.playbackRate = settingsRef.current.voiceSpeed || 1.0;
-          audio.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
-          currentAudioRef.current = audio;
-
-          const startEnvelopeLoop = () => {
-            stopEnvelopeSync();
-            const step = () => {
-              if (!isSpeakingRef.current || !currentAudioRef.current) return;
-              if (envelope.length > 0) {
-                const idx = Math.min(
-                  envelope.length - 1,
-                  Math.max(0, Math.floor(currentAudioRef.current.currentTime * 50))
-                );
-                setSpeechAmplitude(envelope[idx]);
-              } else {
-                setSpeechAmplitude(0.35 + Math.sin(performance.now() * 0.015) * 0.2);
-              }
-              envelopeRafRef.current = requestAnimationFrame(step);
-            };
-            envelopeRafRef.current = requestAnimationFrame(step);
-          };
-
-          audio.onplay = () => {
-            isSpeakingRef.current = true;
-            setIsSpeaking(true);
-            onStateEvent('AI_STARTS_RESPONSE');
-            startEnvelopeLoop();
-          };
-          audio.onended = finishSpeaking;
-          audio.onerror = () => speakWithBrowserFallback();
-
-          await audio.play();
-          return;
-        }
-      } catch (audioErr) {
-        console.warn('Audio playback fallback to Web Speech:', audioErr);
+      if (preloadedAudioBase64) {
+        sentenceQueueRef.current.push({
+          text,
+          index: 0,
+          audioPromise: Promise.resolve(preloadedAudioBase64),
+        });
+      } else {
+        sentenceQueueRef.current.push({
+          text,
+          index: 0,
+          audioPromise: fetchTtsWav(text, genId),
+        });
       }
-
-      speakWithBrowserFallback();
+      await drainSentenceQueue(genId);
     },
-    [onStateEvent, stopEnvelopeSync, stopSpeaking]
+    [drainSentenceQueue, fetchTtsWav, onStateEvent, stopSpeaking]
   );
 
   const startAudioRecorder = useCallback(async () => {
@@ -558,6 +734,9 @@ export function useVoiceInteractionController({
     stopListening,
     toggleMic,
     speakText,
+    beginSpeechStream,
+    enqueueSpeechSentence,
+    finishSpeechStream,
     stopSpeaking,
     abortRecognition,
   };

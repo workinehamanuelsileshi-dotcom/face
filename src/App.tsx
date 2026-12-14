@@ -6,7 +6,18 @@ import { useVoiceInteractionController } from './controllers/VoiceInteractionCon
 import { useAdaptiveInteractionController } from './controllers/AdaptiveInteractionController';
 import { loadStoredSettings, saveStoredSettings } from './utils/storage';
 import { Settings, Theme } from './types';
-import { AlertTriangle, Moon, Sun, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  FolderOpen,
+  LogIn,
+  LogOut,
+  Moon,
+  Sun,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 
 export default function App() {
   const [theme, setTheme] = useState<Theme>(() => {
@@ -41,6 +52,7 @@ export default function App() {
   } = useFaceController();
 
   const [inputText, setInputText] = useState('');
+  const [headerSpacesOpen, setHeaderSpacesOpen] = useState(false);
 
   const submitUserInputRef = useRef<(transcript: string) => Promise<void>>(
     async () => {}
@@ -69,6 +81,9 @@ export default function App() {
     stopListening,
     toggleMic,
     speakText,
+    beginSpeechStream,
+    enqueueSpeechSentence,
+    finishSpeechStream,
     stopSpeaking,
     abortRecognition,
   } = useVoiceInteractionController({
@@ -96,6 +111,9 @@ export default function App() {
     sendEvent,
     clearError,
     speakText,
+    beginSpeechStream,
+    enqueueSpeechSentence,
+    finishSpeechStream,
     stopSpeaking,
     abortRecognition,
     startListening,
@@ -132,7 +150,9 @@ export default function App() {
 
   const handleSendMessage = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!inputText.trim() || adaptive.isProcessing) return;
+    if ((!inputText.trim() && !adaptive.pendingAttachment) || adaptive.isProcessing) {
+      return;
+    }
     const text = inputText;
     setInputText('');
     void adaptive.submitUserInput(text);
@@ -173,14 +193,106 @@ export default function App() {
     (adaptive.liveCaption?.role === 'error' || Boolean(errorMessage));
 
   return (
-    <div className="min-h-dvh w-screen flex flex-col justify-between bg-[#F7F7F7] dark:bg-[#0D0D0F] text-[#111111] dark:text-zinc-100 overflow-x-hidden transition-colors duration-300">
+    <div className="h-dvh w-screen flex flex-col justify-between bg-[#F7F7F7] dark:bg-[#0D0D0F] text-[#111111] dark:text-zinc-100 overflow-hidden transition-colors duration-300">
       {/* Minimal Header */}
-      <header className="w-full px-6 sm:px-8 pt-5 pb-2 flex items-center justify-between shrink-0">
+      <header className="relative z-20 w-full px-6 sm:px-8 pt-5 pb-2 flex items-center justify-between shrink-0">
         <span className="text-sm font-semibold tracking-tight text-[#111111] dark:text-zinc-100 whitespace-nowrap shrink-0">
           Face AI
         </span>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="relative flex items-center gap-2 shrink-0">
+          {adaptive.mode === 'companion' && adaptive.savedSpaces.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setHeaderSpacesOpen((v) => !v)}
+                aria-label="Open saved spatial spaces"
+                className="h-9 px-3 rounded-xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800 text-xs font-medium text-[#111111] dark:text-zinc-200 hover:bg-[#EAEAEA]/50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#22D3EE]" />
+                <span>Spaces</span>
+                <span className="font-mono tabular-nums text-[11px] text-[#76767C] dark:text-zinc-400">
+                  {adaptive.savedSpaces.length}
+                </span>
+              </button>
+
+              {headerSpacesOpen && (
+                <div className="absolute right-0 top-11 z-40 w-72 rounded-2xl bg-white dark:bg-[#0A1628] border border-[#EAEAEA] dark:border-[#1E3354] shadow-lg p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#111111] dark:text-slate-100">
+                      Saved Spatial Spaces
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setHeaderSpacesOpen(false)}
+                      className="text-[11px] text-[#76767C] hover:text-[#111111] dark:hover:text-slate-100"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                    {adaptive.savedSpaces.map((sp) => (
+                      <div
+                        key={sp.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#EAEAEA] dark:border-[#1E3354] px-2.5 py-2 hover:border-[#2563EB]/40"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            adaptive.restoreSavedSpace(sp);
+                            setHeaderSpacesOpen(false);
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="text-xs font-medium text-[#111111] dark:text-slate-100 truncate">
+                            {sp.title}
+                          </div>
+                          <div className="text-[11px] text-[#76767C] dark:text-slate-400 truncate">
+                            {sp.topic}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => adaptive.deleteSavedSpace(sp.id)}
+                          aria-label={`Delete ${sp.title}`}
+                          className="p-1 text-[#76767C] hover:text-red-500 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {adaptive.authReady && (
+            adaptive.currentUser ? (
+              <button
+                type="button"
+                onClick={adaptive.signOutAccount}
+                title={`Signed in as ${adaptive.currentUser.displayName || adaptive.currentUser.email || 'User'}. Click to sign out`}
+                className="h-9 px-2.5 rounded-xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800 text-xs font-medium text-[#111111] dark:text-zinc-200 hover:bg-[#EAEAEA]/50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5 text-[#76767C] dark:text-zinc-400" />
+                <span className="hidden sm:inline max-w-[96px] truncate">
+                  {adaptive.currentUser.displayName?.split(' ')[0] || 'Account'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={adaptive.signInAccount}
+                title="Sign in with Google to sync saved spatial spaces"
+                className="h-9 px-2.5 rounded-xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800 text-xs font-medium text-[#111111] dark:text-zinc-200 hover:bg-[#EAEAEA]/50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Sign in</span>
+              </button>
+            )
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -222,7 +334,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Adaptive Primary Stage: Seamless transition between Companion Mode and Spatial Intelligence Presentation */}
+      {/* Adaptive Primary Stage: Seamless transition between Companion Mode and Spatial Intelligence / Explainer Stage */}
       <SpatialPresentationStage
         mode={adaptive.mode}
         theme={theme}
@@ -233,6 +345,7 @@ export default function App() {
         acknowledgmentNonce={acknowledgmentNonce}
         reducedMotion={reducedMotion}
         isFetchingResearch={adaptive.isFetchingResearch}
+        researchState={adaptive.researchState}
         camera={adaptive.camera}
         presenterGazeBias={adaptive.presenterGazeBias}
         presenterPosture={adaptive.presenterPosture}
@@ -242,16 +355,43 @@ export default function App() {
         expandedCardId={adaptive.expandedCardId}
         selectedChartPoint={adaptive.selectedChartPoint}
         isPausedForReading={adaptive.isPausedForReading}
+        canResumeExplanation={adaptive.canResumeExplanation}
+        explanationDepth={adaptive.explanationDepth}
+        activeSentenceIndex={adaptive.activeSentenceIndex}
+        activeProcessStepIndex={adaptive.activeProcessStepIndex}
+        spokenText={adaptive.spokenText}
+        renderQuality={adaptive.renderQuality}
+        selected3DObject={adaptive.selected3DObject}
+        hovered3DObject={adaptive.hovered3DObject}
+        explainerDomain={adaptive.explainerDomain}
+        sceneCommand={adaptive.sceneCommand}
         onFaceSingleTap={handleFaceSingleTap}
         onFaceInterruptSpeaking={handleFaceInterruptSpeaking}
         onSelectView={adaptive.selectView}
         onStepSection={adaptive.stepSection}
         onSelectCard={adaptive.selectCard}
+        onSelectSpatialTarget={adaptive.selectSpatialTarget}
+        onSelect3DObject={adaptive.select3DObject}
+        onHover3DObject={adaptive.hover3DObject}
+        onDomainResolved={adaptive.setExplainerDomain}
+        onDispatchSceneCommand={adaptive.dispatchSceneCommand}
+        onSetRenderQuality={adaptive.setRenderQuality}
+        onAskAboutSelected3DObject={adaptive.askAboutSelected3DObject}
         onToggleExpandCard={adaptive.toggleExpandCard}
         onSelectChartPoint={adaptive.selectChartPoint}
         onAskAboutSelection={adaptive.askAboutSelection}
+        onSetExplanationDepth={adaptive.setExplanationDepth}
+        onExplainerAction={adaptive.onExplainerAction}
         onPauseOrResume={adaptive.pauseReadingOrResume}
         onClosePresentation={adaptive.closePresentation}
+        simulationValues={adaptive.simulationValues}
+        onSimulationParamChange={adaptive.setSimulationParam}
+        onResetSimulationParams={adaptive.resetSimulationParams}
+        savedSpaces={adaptive.savedSpaces}
+        isSavingSpace={adaptive.isSavingSpace}
+        onSaveCurrentSpace={adaptive.saveCurrentSpace}
+        onOpenSavedSpace={adaptive.restoreSavedSpace}
+        onDeleteSavedSpace={adaptive.deleteSavedSpace}
       />
 
       {/* Essential Interaction Controls */}
@@ -260,7 +400,7 @@ export default function App() {
           className={`mx-auto space-y-3 transition-all duration-300 ${
             adaptive.mode === 'intelligence'
               ? 'max-w-[640px]'
-              : 'max-w-[500px]'
+              : 'max-w-[580px]'
           }`}
         >
           {displayCaptionText && (
@@ -305,6 +445,10 @@ export default function App() {
             isVoiceActive={isVoiceActive}
             isRecordingAudio={isRecordingAudio}
             onToggleMic={handleToggleMic}
+            explainerModeEnabled={adaptive.explainerModeEnabled}
+            onToggleExplainerMode={adaptive.toggleExplainerMode}
+            pendingAttachment={adaptive.pendingAttachment}
+            onAttachDocument={adaptive.attachDocument}
           />
         </div>
       </footer>

@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import {
   ChartSeriesPoint,
+  ExplanationDepth,
   Message,
   PresentationContextSnapshot,
   PresentationMode,
@@ -29,8 +30,20 @@ export function useConversationContextManager() {
       presentation: PresentationPayload | null;
       selectedCardId: string | null;
       selectedChartPoint: ChartSeriesPoint | null;
+      explainerActive?: boolean;
+      explanationDepth?: ExplanationDepth;
+      activeSectionIndex?: number;
     }): PresentationContextSnapshot => {
-      const { mode, activeView, presentation, selectedCardId, selectedChartPoint } = params;
+      const {
+        mode,
+        activeView,
+        presentation,
+        selectedCardId,
+        selectedChartPoint,
+        explainerActive,
+        explanationDepth,
+        activeSectionIndex,
+      } = params;
       const selectedCard = presentation?.cards.find((c) => c.id === selectedCardId) || null;
 
       return {
@@ -38,6 +51,12 @@ export function useConversationContextManager() {
         activeView,
         presentationTitle: presentation?.title,
         presentationTopic: presentation?.topic,
+        explainerActive: Boolean(
+          explainerActive || presentation?.layoutType === 'explainer'
+        ),
+        explanationDepth: explanationDepth || presentation?.explanationDepth || 'standard',
+        activeSectionIndex,
+        documentName: presentation?.documentName || null,
         selectedCardId,
         selectedCardTitle: selectedCard?.title || null,
         selectedChartPoint,

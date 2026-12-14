@@ -39,19 +39,124 @@ export interface Settings {
 }
 
 // ============================================================================
-// Adaptive Interaction & Spatial Presentation Types
+// Adaptive Interaction, 3D Robot & Spatial Presentation Types
 // ============================================================================
 
 export type PresentationMode = 'companion' | 'intelligence';
 
+export type PresentationLayoutType =
+  | 'news'
+  | 'research'
+  | 'data'
+  | 'comparison'
+  | 'explainer';
+
 export type PresentationViewType =
   | 'overview'
+  | 'explainer'
+  | 'knowledge_graph'
+  | 'news'
   | 'statistics'
   | 'comparison'
   | 'timeline'
   | 'diagram'
   | 'map'
   | 'sources';
+
+export type SpatialCommunicationMethod =
+  | 'conversation'
+  | 'info_cards'
+  | 'interactive_diagram'
+  | 'knowledge_graph'
+  | '3d_model'
+  | 'data_visualization'
+  | 'simulation'
+  | 'guided_presentation'
+  | 'step_demonstration';
+
+export type SpatialTemplateId =
+  | 'electric_vehicle'
+  | 'solar_system_gravity'
+  | 'pendulum_mechanics'
+  | 'wave_interference'
+  | 'harmonic_surface'
+  | 'neural_pipeline'
+  | 'molecular_helix'
+  | 'strategy_equilibrium'
+  | 'timeline_chain'
+  | 'concept_cluster';
+
+export type SpatialPresentationStage =
+  | 'idle'
+  | 'scene_intro'
+  | 'object_intro'
+  | 'guided_explanation'
+  | 'relationship_demo'
+  | 'focused_exploration'
+  | 'conclusion';
+
+export type ExplanationDepth = 'quick' | 'standard' | 'deep';
+
+export type ExplanationCardKind =
+  | 'concept'
+  | 'process'
+  | 'data'
+  | 'comparison'
+  | 'timeline'
+  | 'evidence'
+  | 'example'
+  | 'insight';
+
+export type ExplanationSectionType =
+  | 'context'
+  | 'overview'
+  | 'how_it_works'
+  | 'mechanisms'
+  | 'key_points'
+  | 'visual_breakdown'
+  | 'examples'
+  | 'deeper_insights'
+  | 'evidence'
+  | 'conclusion';
+
+export type ExplainerActionType =
+  | 'activate'
+  | 'deeper'
+  | 'simpler'
+  | 'example'
+  | 'how_it_works'
+  | 'compare'
+  | 'explain_diagram'
+  | 'summarize'
+  | 'resume';
+
+export type CardSemanticCategory =
+  | 'research'
+  | 'data'
+  | 'concept'
+  | 'comparison'
+  | 'summary'
+  | 'source';
+
+export interface ExplanationProcessStage {
+  id: string;
+  stepNumber: number;
+  title: string;
+  detail: string;
+  role?: string;
+  inputs?: string;
+  outputs?: string;
+  connectsTo?: string[];
+}
+
+export interface AttachmentPayload {
+  name: string;
+  kind: 'text' | 'image';
+  mimeType: string;
+  textContent?: string;
+  dataBase64?: string;
+  sizeBytes?: number;
+}
 
 export type FactVerificationStatus = 'verified' | 'estimate' | 'unavailable';
 
@@ -60,6 +165,20 @@ export interface PresentationSource {
   url: string;
   publisher?: string;
   publishedDate?: string;
+}
+
+export interface NewsArticleItem {
+  id: string;
+  headline: string;
+  publisher: string;
+  publishedDate?: string;
+  url?: string;
+  imageUrl?: string;
+  summary: string;
+  confirmedFacts: string[];
+  analysisPoints?: string[];
+  uncertaintyNote?: string;
+  relatedDevelopments?: string[];
 }
 
 export interface PresentationMetric {
@@ -123,6 +242,8 @@ export interface DiagramNode {
   role: string;
   detail?: string;
   connectsTo?: string[];
+  inputs?: string;
+  outputs?: string;
 }
 
 export interface MapRegionPoint {
@@ -152,7 +273,22 @@ export interface PresentationCard {
     | 'diagram'
     | 'map'
     | 'conclusion'
-    | 'sources';
+    | 'sources'
+    | 'concept'
+    | 'process'
+    | 'evidence'
+    | 'example';
+  cardCategory?: CardSemanticCategory;
+  explanationKind?: ExplanationCardKind;
+  sectionType?: ExplanationSectionType;
+  keyPoints?: string[];
+  mechanismNote?: string;
+  deeperInsights?: string[];
+  exampleText?: string;
+  processStages?: ExplanationProcessStage[];
+  connectsToCardIds?: string[];
+  speechSectionIndex?: number;
+  uncertaintyNote?: string;
   verification: FactVerificationStatus;
   metrics?: PresentationMetric[];
   sourceIndices?: number[];
@@ -165,22 +301,114 @@ export interface PresentationDataStatus {
   retrievedAt: number;
 }
 
+export interface SpatialSimulationParameter {
+  id: string;
+  label: string;
+  unit?: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  defaultValue: number;
+  affectsComponentIds?: string[];
+}
+
+export interface SpatialComponentSpec {
+  id: string;
+  name: string;
+  role: string;
+  description: string;
+  partKey: string;
+  category?: string;
+  metrics?: Array<{ label: string; value: string }>;
+  connectsTo?: string[];
+}
+
+export interface SpatialKnowledgeEntity {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  attributes?: Array<{ label: string; value: string }>;
+  evidence?: string;
+  relatedIds?: string[];
+  associatedObjectId?: string;
+  sourceIndices?: number[];
+}
+
+export interface SpatialKnowledgeRelation {
+  id: string;
+  fromId: string;
+  toId: string;
+  label: string;
+  strength?: number;
+  mechanism?: string;
+}
+
+export interface SpatialKnowledgeGraphData {
+  title?: string;
+  summary?: string;
+  entities: SpatialKnowledgeEntity[];
+  relations: SpatialKnowledgeRelation[];
+}
+
+export interface SpatialSceneBlueprint {
+  communicationMethod: SpatialCommunicationMethod;
+  templateId: SpatialTemplateId;
+  domain: ExplainerSubjectDomain;
+  title: string;
+  subtitle?: string;
+  components: SpatialComponentSpec[];
+  flows?: Array<{
+    id: string;
+    fromId: string;
+    toId: string;
+    label: string;
+    intensity?: number;
+  }>;
+  simulationParameters?: SpatialSimulationParameter[];
+}
+
 export interface PresentationPayload {
   id: string;
   title: string;
   topic: string;
   summary: string;
+  layoutType?: PresentationLayoutType;
+  communicationMethod?: SpatialCommunicationMethod;
   activeView: PresentationViewType;
   availableViews: PresentationViewType[];
+  explanationDepth?: ExplanationDepth;
+  explainerSections?: ExplanationSectionType[];
+  sourceMode?: 'research' | 'document' | 'concept';
+  documentName?: string;
+  news?: NewsArticleItem[];
   cards: PresentationCard[];
   chart?: PresentationChart | null;
   comparison?: PresentationComparison | null;
   timeline?: TimelineItem[];
   diagram?: DiagramNode[];
   mapPoints?: MapRegionPoint[];
+  spatialScene?: SpatialSceneBlueprint | null;
+  knowledgeGraph?: SpatialKnowledgeGraphData | null;
   sources: PresentationSource[];
   dataStatus: PresentationDataStatus;
   focusCardId?: string;
+  savedSpaceId?: string;
+}
+
+export interface SavedSpatialSpace {
+  id: string;
+  userId: string;
+  title: string;
+  topic: string;
+  summary: string;
+  presentation: PresentationPayload;
+  activeView: PresentationViewType;
+  simulationValues?: Record<string, number>;
+  conversationExcerpt?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export type AdaptiveCommandType =
@@ -197,7 +425,11 @@ export interface IntentClassificationResult {
   recommendedMode: PresentationMode;
   commandType: AdaptiveCommandType;
   requestedView?: PresentationViewType;
+  preferredLayout?: PresentationLayoutType;
   depthDirection?: 'deeper' | 'simpler';
+  requestedDepth?: ExplanationDepth;
+  isExplainerRequest?: boolean;
+  explainerAction?: ExplainerActionType;
   referencedCardId?: string;
   requiresRealWorldResearch: boolean;
   confidence: number;
@@ -209,9 +441,155 @@ export interface PresentationContextSnapshot {
   activeView: PresentationViewType;
   presentationTitle?: string;
   presentationTopic?: string;
+  explainerActive?: boolean;
+  explanationDepth?: ExplanationDepth;
+  activeSectionIndex?: number;
+  documentName?: string | null;
   selectedCardId?: string | null;
   selectedCardTitle?: string | null;
   selectedChartPoint?: ChartSeriesPoint | null;
   cardsSummary?: Array<{ id: string; title: string; kind: string }>;
   availableViews?: PresentationViewType[];
 }
+
+// ============================================================================
+// Cinematic Research Laboratory & Choreography Types
+// ============================================================================
+
+export type ResearchPhase =
+  | 'idle'
+  | 'understanding'
+  | 'investigation'
+  | 'analysis'
+  | 'presentation'
+  | 'followup';
+
+export type CameraShotPreset =
+  | 'closeup'
+  | 'medium_transition'
+  | 'wide_presenter'
+  | 'focus_left'
+  | 'focus_right'
+  | 'focus_chart'
+  | 'focus_object'
+  | 'detailed_inspection'
+  | 'user_priority';
+
+export type SpatialAnchorKind =
+  | 'card'
+  | 'news'
+  | 'chart'
+  | 'comparison'
+  | 'timeline'
+  | 'diagram'
+  | 'source';
+
+export interface SpatialAnchorTarget {
+  id: string;
+  slotIndex: number;
+  side: 'left' | 'right' | 'center';
+  kind: SpatialAnchorKind;
+  cardCategory?: CardSemanticCategory;
+  title: string;
+  subtitle?: string;
+  summarySnippet?: string;
+  bulletLines?: string[];
+  metricItems?: Array<{ label: string; value: string; delta?: string }>;
+  comparisonPair?: [string, string];
+  metricBadge?: string;
+  sourceLabel?: string;
+  status: FactVerificationStatus;
+  connectedToId?: string;
+}
+
+export interface PresentationFocusTarget {
+  id: string | null;
+  side: 'left' | 'right' | 'center';
+  kind: SpatialAnchorKind | 'none';
+  cameraPreset: CameraShotPreset;
+  highlightIndex: number;
+  gestureIntent:
+    | 'relaxed'
+    | 'summon'
+    | 'examine'
+    | 'connect'
+    | 'point'
+    | 'open_present';
+}
+
+export interface ResearchProgressSnapshot {
+  phase: ResearchPhase;
+  presentationStage?: SpatialPresentationStage;
+  stepLabel: string;
+  discoveredSources: PresentationSource[];
+  groundingMode: string;
+  activeAnchorId: string | null;
+  phaseStartedAt: number;
+  connectionPairs: Array<[string, string]>;
+}
+
+// ============================================================================
+// True 3D Interactive Scene, Explainer Geometry & Manipulation Types
+// ============================================================================
+
+export type ExplainerSubjectDomain =
+  | 'physics'
+  | 'math'
+  | 'business'
+  | 'technology'
+  | 'biology'
+  | 'research'
+  | 'general';
+
+export type SpatialObjectKind =
+  | 'panel'
+  | 'chart_3d'
+  | 'chart_bar'
+  | 'diagram_3d'
+  | 'diagram_node'
+  | 'explainer_model'
+  | 'explainer_part'
+  | 'graph_3d'
+  | 'graph_node'
+  | 'news_panel'
+  | 'comparison_3d';
+
+export type RenderQualityMode = 'auto' | 'high' | 'eco';
+
+export interface SpatialSelectionInfo {
+  id: string;
+  kind: SpatialObjectKind;
+  label: string;
+  subtitle?: string;
+  detail?: string;
+  metricValue?: string;
+  parentObjectId?: string;
+  compareTargetId?: string | null;
+  worldPosition?: [number, number, number];
+}
+
+export interface SpatialSceneCommand {
+  nonce: number;
+  type:
+    | 'zoom_in'
+    | 'zoom_out'
+    | 'rotate_model'
+    | 'focus_object'
+    | 'compare_objects'
+    | 'expand_object'
+    | 'collapse_object'
+    | 'isolate_object'
+    | 'hide_object'
+    | 'show_whole_system'
+    | 'focus_relationship'
+    | 'set_simulation_param'
+    | 'reset_view';
+  targetId?: string;
+  secondaryTargetId?: string;
+  deltaYaw?: number;
+  deltaPitch?: number;
+  simulationParamId?: string;
+  simulationParamValue?: number;
+}
+
+

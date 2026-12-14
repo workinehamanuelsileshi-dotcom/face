@@ -6,6 +6,8 @@ import { GoogleGenAI, Type, GenerateContentResponse, ThinkingLevel } from '@goog
 import { Agent } from '@mastra/core/agent';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
+import { SceneDataValidator } from './src/engines/SceneDataValidator';
+import { SpatialIntelligenceEngine } from './src/engines/SpatialIntelligenceEngine';
 
 dotenv.config({ quiet: true });
 
@@ -43,8 +45,126 @@ const CHAT_MODEL_CHAIN = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
 ];
+const FAST_MODEL_CHAIN = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+];
 const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+
+// In-memory TTL caches for research grounding and verified OpenGraph article metadata
+const researchCache = new Map<string, { expiresAt: number; value: any }>();
+const articleMetaCache = new Map<
+  string,
+  { expiresAt: number; value: { publisher?: string; publishedDate?: string; imageUrl?: string } }
+>();
+
+function getCached<T>(map: Map<string, { expiresAt: number; value: T }>, key: string): T | null {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCached<T>(map: Map<string, { expiresAt: number; value: T }>, key: string, value: T, ttlMs: number) {
+  if (map.size > 160) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) map.delete(firstKey);
+  }
+  map.set(key, { expiresAt: Date.now() + ttlMs, value });
+}
+
+/**
+ * Incrementally extracts decoded characters from the `"response": "..."` field
+ * while structured Gemini JSON is still streaming, enabling sub-second text/TTS start.
+ */
+class ResponseFieldStreamParser {
+  private buffer = '';
+  private started = false;
+  private finished = false;
+  private cursor = 0;
+  private escaped = false;
+  private unicodeDigits = '';
+  private readingUnicode = false;
+
+  feed(chunk: string): string {
+    if (this.finished || !chunk) return '';
+    this.buffer += chunk;
+
+    if (!this.started) {
+      const m = /"response"\s*:\s*"/.exec(this.buffer);
+      if (!m) return '';
+      this.started = true;
+      this.cursor = m.index + m[0].length;
+    }
+
+    let out = '';
+    while (this.cursor < this.buffer.length && !this.finished) {
+      const ch = this.buffer[this.cursor++];
+      if (this.readingUnicode) {
+        this.unicodeDigits += ch;
+        if (this.unicodeDigits.length === 4) {
+          const code = parseInt(this.unicodeDigits, 16);
+          if (!Number.isNaN(code)) out += String.fromCharCode(code);
+          this.readingUnicode = false;
+          this.unicodeDigits = '';
+        }
+        continue;
+      }
+      if (this.escaped) {
+        this.escaped = false;
+        if (ch === 'n') out += '\n';
+        else if (ch === 't') out += '\t';
+        else if (ch === 'r') out += '\r';
+        else if (ch === 'u') {
+          this.readingUnicode = true;
+          this.unicodeDigits = '';
+        } else {
+          out += ch;
+        }
+        continue;
+      }
+      if (ch === '\\') {
+        this.escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        this.finished = true;
+        break;
+      }
+      out += ch;
+    }
+    return out;
+  }
+}
+
+function isSimpleFastCompanionTurn(
+  lastMessage: string,
+  intentHint: any,
+  attachment: any,
+  presentationContext: any,
+  explainerMode: boolean = false
+): boolean {
+  if (attachment) return false;
+  if (explainerMode) return false;
+  if (intentHint?.isExplainerRequest) return false;
+  if (intentHint?.requiresRealWorldResearch) return false;
+  if (intentHint?.recommendedMode === 'intelligence') return false;
+  if (presentationContext?.currentMode === 'intelligence' || presentationContext?.explainerActive) {
+    return false;
+  }
+  if (
+    /\b(remember|save|memory|task|remind|todo|email|calendar|drive|schedule|time|date|today|http:\/\/|https:\/\/|latest|news|research|compare|chart|statistics|stats|metrics|table|timeline|diagram|map|sources|explain|walk me through|break down|how does|how do)\b/i.test(
+      lastMessage
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
 
 let integrationsState = [
   { id: 'search', name: 'Web Research Engine', description: 'Real-time web search and knowledge retrieval via Gemini Grounding', connected: true, permission: 'read-only' },
@@ -73,8 +193,66 @@ function getUserTasks(userKey: string): ServerTask[] {
   return userTaskStore.get(userKey)!;
 }
 
-// Track temporary outages per model so multi-turn voice chat stays fast without failing repeatedly
+// Track temporary outages / quota exhaustion per model so multi-turn voice chat never stalls on exhausted models
 const modelCooldownUntil = new Map<string, number>();
+
+function isQuotaExhaustedError(err: any): boolean {
+  const status = err?.status || err?.code;
+  const msg = String(err?.message || '');
+  return (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('exceeded your current quota')
+  );
+}
+
+function isDailyQuotaExhaustedError(err: any): boolean {
+  const msg = String(err?.message || '');
+  return (
+    isQuotaExhaustedError(err) &&
+    (/PerDay/i.test(msg) || /per day/i.test(msg) || /retry in \d+h/i.test(msg))
+  );
+}
+
+function recordModelFailure(model: string, err: any, timedOut: boolean): void {
+  const status = err?.status || err?.code;
+  const msg = String(err?.message || '');
+  if (isDailyQuotaExhaustedError(err)) {
+    modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
+    return;
+  }
+  if (status === 404 || msg.includes('NOT_FOUND')) {
+    modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
+    return;
+  }
+  // Never cool down the fallback workhorse on transient RPM 429 or 503/timeout
+  if (model === FALLBACK_CHAT_MODEL) {
+    return;
+  }
+  const hasOtherHealthyModel = FAST_MODEL_CHAIN.some(
+    (m) => m !== model && (modelCooldownUntil.get(m) || 0) <= Date.now()
+  );
+  if (isQuotaExhaustedError(err) && hasOtherHealthyModel) {
+    modelCooldownUntil.set(model, Date.now() + 4_000);
+    return;
+  }
+  const isTransient =
+    status === 503 ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    timedOut;
+  if (isTransient && hasOtherHealthyModel) {
+    modelCooldownUntil.set(model, Date.now() + 18_000);
+  }
+}
+
+function buildHealthyModelChain(candidateModels: string[]): string[] {
+  const now = Date.now();
+  const active = candidateModels.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
+  return active.length > 0 ? active : candidateModels;
+}
 
 // Resilient Gemini call helper: retries transient 503 blips cleanly and falls back across healthy Gemini models
 async function callWithResilience<T>(
@@ -83,16 +261,22 @@ async function callWithResilience<T>(
   candidateModels: string[] = CHAT_MODEL_CHAIN,
   timeoutMs: number = 35000
 ): Promise<{ result: T; modelUsed: string }> {
-  const now = Date.now();
-  const activeModels = candidateModels.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
-  const baseModels = activeModels.length > 0 ? activeModels : candidateModels;
-  // Retry primary model once after a brief backoff on transient spikes before falling back
+  const baseModels = buildHealthyModelChain(candidateModels);
   const modelsToTry =
-    baseModels.length > 0 ? [baseModels[0], ...baseModels] : candidateModels;
+    baseModels.length > 0
+      ? [baseModels[0], baseModels[0], ...baseModels.slice(1)]
+      : [...candidateModels, candidateModels[0]];
+  if (modelsToTry.length < 3) {
+    modelsToTry.push(modelsToTry[0]);
+  }
   let lastError: any;
 
   for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
     const model = modelsToTry[attempt];
+    if ((modelCooldownUntil.get(model) || 0) > Date.now() && attempt > 0) {
+      continue;
+    }
+
     const abortController = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -108,30 +292,32 @@ async function callWithResilience<T>(
       modelCooldownUntil.delete(model);
       return { result, modelUsed: model };
     } catch (err: any) {
-      lastError = err;
-      const status = err?.status || err?.code;
+      if (!lastError || !isDailyQuotaExhaustedError(err)) {
+        lastError = err;
+      }
       const msg = String(err?.message || '');
-      const isTransient =
-        status === 503 ||
-        status === 429 ||
-        status === 404 ||
-        msg.includes('503') ||
-        msg.includes('429') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('high demand') ||
-        msg.includes('timed out') ||
-        msg.includes('aborted');
+      const timedOut = msg.includes('timed out') || msg.includes('aborted');
+      const dailyQuotaHit = isDailyQuotaExhaustedError(err);
+      const quotaHit = isQuotaExhaustedError(err);
 
-      if (isTransient && attempt > 0) {
-        modelCooldownUntil.set(model, Date.now() + 12_000);
+      if (quotaHit || timedOut || attempt > 0) {
+        if (!operationName.toLowerCase().includes('search')) {
+          recordModelFailure(model, err, timedOut);
+        }
       }
 
       console.warn(
         `[GeminiResilience] ${operationName} failed on ${model} (attempt ${attempt + 1}/${modelsToTry.length}): ${msg.slice(0, 140)}`
       );
 
+      if (dailyQuotaHit && attempt + 1 < modelsToTry.length && modelsToTry[attempt + 1] === model) {
+        attempt++;
+      } else if (dailyQuotaHit && model !== FALLBACK_CHAT_MODEL && modelsToTry.length < 4) {
+        modelsToTry.push(FALLBACK_CHAT_MODEL);
+      }
+
       if (attempt < modelsToTry.length - 1) {
-        await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, quotaHit ? 650 : 400));
       }
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
@@ -140,20 +326,108 @@ async function callWithResilience<T>(
   throw lastError;
 }
 
+async function fetchVerifiedArticleMetadata(
+  sourceUrl: string
+): Promise<{ publisher?: string; publishedDate?: string; imageUrl?: string }> {
+  const cached = getCached(articleMetaCache, sourceUrl);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1100);
+  try {
+    const resp = await fetch(sourceUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; FaceAIResearchBot/1.0)',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+    const ct = resp.headers.get('content-type') || '';
+    if (!resp.ok || !ct.includes('text/html')) return {};
+
+    // Read only head chunk up to ~48KB cleanly
+    const reader = resp.body?.getReader();
+    let html = '';
+    if (reader) {
+      const decoder = new TextDecoder();
+      while (html.length < 48000) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        html += decoder.decode(value, { stream: true });
+        if (html.includes('</head>')) break;
+      }
+      void reader.cancel();
+    } else {
+      html = (await resp.text()).slice(0, 48000);
+    }
+
+    const extractMeta = (attr: string): string | undefined => {
+      const re = new RegExp(
+        `<meta[^>]+(?:property|name)=["']${attr}["'][^>]+content=["']([^"']+)["']|<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${attr}["']`,
+        'i'
+      );
+      const m = html.match(re);
+      return (m?.[1] || m?.[2])?.trim();
+    };
+
+    const rawImg = extractMeta('og:image') || extractMeta('twitter:image');
+    let imageUrl: string | undefined;
+    if (rawImg) {
+      try {
+        const resolved = new URL(rawImg, resp.url || sourceUrl).toString();
+        if (/^https?:\/\//i.test(resolved) && !/favicon|sprite|spacer|1x1/i.test(resolved)) {
+          imageUrl = resolved;
+        }
+      } catch {
+        imageUrl = undefined;
+      }
+    }
+
+    const publisher =
+      extractMeta('og:site_name') ||
+      new URL(resp.url || sourceUrl).hostname.replace(/^www\./i, '');
+    const rawDate =
+      extractMeta('article:published_time') ||
+      extractMeta('publish-date') ||
+      extractMeta('date');
+    const publishedDate = rawDate ? rawDate.slice(0, 24) : undefined;
+
+    const result = {
+      ...(publisher ? { publisher: publisher.slice(0, 60) } : {}),
+      ...(publishedDate ? { publishedDate } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
+    };
+    setCached(articleMetaCache, sourceUrl, result, 10 * 60 * 1000);
+    return result;
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function sanitizePresentationPayload(
   raw: any,
-  collectedSources: Array<{ title: string; url: string }>,
+  collectedSources: Array<{ title: string; url: string; publisher?: string; publishedDate?: string; imageUrl?: string }>,
   groundingMode: 'live-search' | 'model-knowledge' | 'none',
-  groundingNotice?: string
+  groundingNotice?: string,
+  verifiedImageSet?: Set<string>
 ) {
   if (!raw || typeof raw !== 'object') return null;
 
   const mergedSources: Array<{ title: string; url: string; publisher?: string; publishedDate?: string }> = [];
   const seenUrls = new Set<string>();
+  const collectedUrlSet = new Set(collectedSources.map((s) => s.url.trim()));
 
-  const addSource = (title: any, url: any, publisher?: any, publishedDate?: any) => {
+  const isPlaceholderUrl = (url: string) =>
+    /^https?:\/\/([^/]*\.)?(example\.com|example\.org|example\.net|placeholder\.com|localhost)/i.test(url);
+
+  const addSource = (title: any, url: any, publisher?: any, publishedDate?: any, requireCollected = false) => {
     const cleanUrl = typeof url === 'string' ? url.trim() : '';
-    if (!/^https?:\/\//i.test(cleanUrl) || seenUrls.has(cleanUrl)) return;
+    if (!/^https?:\/\//i.test(cleanUrl) || isPlaceholderUrl(cleanUrl) || seenUrls.has(cleanUrl)) return;
+    if (requireCollected && collectedSources.length === 0) return;
     seenUrls.add(cleanUrl);
     mergedSources.push({
       title: String(title || cleanUrl).trim().slice(0, 120),
@@ -164,12 +438,13 @@ function sanitizePresentationPayload(
   };
 
   for (const s of collectedSources) {
-    addSource(s.title, s.url);
+    addSource(s.title, s.url, s.publisher, s.publishedDate, false);
   }
   if (Array.isArray(raw.sources)) {
     for (const s of raw.sources) {
       if (s && typeof s === 'object') {
-        addSource(s.title, s.url, s.publisher, s.publishedDate);
+        // Only allow model-supplied source URLs if real grounded sources exist (no fabricated links)
+        addSource(s.title, s.url, s.publisher, s.publishedDate, true);
       }
     }
   }
@@ -181,40 +456,187 @@ function sanitizePresentationPayload(
     return mergedSources.length > 0 ? 'verified' : 'estimate';
   };
 
+  const rawNews = Array.isArray(raw.news) ? raw.news : [];
+  const news = rawNews
+    .filter((n: any) => n && (n.headline || n.summary))
+    .slice(0, 4)
+    .map((n: any, idx: number) => {
+      const candidateUrl = typeof n.url === 'string' ? n.url.trim() : '';
+      const matchedSource =
+        candidateUrl
+          ? collectedSources.find((s) => s.url === candidateUrl)
+          : collectedSources[idx];
+
+      const validUrl =
+        candidateUrl &&
+        /^https?:\/\//i.test(candidateUrl) &&
+        !isPlaceholderUrl(candidateUrl) &&
+        (collectedUrlSet.size === 0 ? false : collectedUrlSet.has(candidateUrl) || Boolean(matchedSource))
+          ? candidateUrl
+          : matchedSource?.url;
+
+      const candidateImage = typeof n.imageUrl === 'string' ? n.imageUrl.trim() : '';
+      const verifiedImage =
+        candidateImage &&
+        /^https?:\/\//i.test(candidateImage) &&
+        !isPlaceholderUrl(candidateImage) &&
+        (!verifiedImageSet || verifiedImageSet.has(candidateImage))
+          ? candidateImage
+          : matchedSource?.imageUrl;
+
+      return {
+        id: String(n.id || `news_${idx + 1}`),
+        headline: String(n.headline || 'Reported Story').slice(0, 140),
+        publisher: String(n.publisher || matchedSource?.publisher || 'Briefing Summary').slice(0, 60),
+        publishedDate: (n.publishedDate || matchedSource?.publishedDate)
+          ? String(n.publishedDate || matchedSource?.publishedDate).slice(0, 40)
+          : undefined,
+        ...(validUrl ? { url: validUrl } : {}),
+        ...(verifiedImage ? { imageUrl: verifiedImage } : {}),
+        summary: String(n.summary || '').slice(0, 520),
+        confirmedFacts: Array.isArray(n.confirmedFacts)
+          ? n.confirmedFacts.slice(0, 5).map((f: any) => String(f).slice(0, 240))
+          : [],
+        analysisPoints: Array.isArray(n.analysisPoints)
+          ? n.analysisPoints.slice(0, 3).map((a: any) => String(a).slice(0, 220))
+          : undefined,
+        uncertaintyNote: n.uncertaintyNote ? String(n.uncertaintyNote).slice(0, 220) : undefined,
+        relatedDevelopments: Array.isArray(n.relatedDevelopments)
+          ? n.relatedDevelopments.slice(0, 3).map((d: any) => String(d).slice(0, 180))
+          : undefined,
+      };
+    });
+
+  const validCardKinds = [
+    'insight',
+    'statistics',
+    'comparison',
+    'timeline',
+    'diagram',
+    'map',
+    'conclusion',
+    'sources',
+    'concept',
+    'process',
+    'evidence',
+    'example',
+  ];
+  const validExplanationKinds = [
+    'concept',
+    'process',
+    'data',
+    'comparison',
+    'timeline',
+    'evidence',
+    'example',
+    'insight',
+  ];
+  const validSectionTypes = [
+    'context',
+    'overview',
+    'how_it_works',
+    'mechanisms',
+    'key_points',
+    'visual_breakdown',
+    'examples',
+    'deeper_insights',
+    'evidence',
+    'conclusion',
+  ];
+  const validCardCategories = ['research', 'data', 'concept', 'comparison', 'summary', 'source'];
+
   const rawCards = Array.isArray(raw.cards) ? raw.cards : [];
   const cards = rawCards
     .filter((c: any) => c && (c.title || c.summary))
-    .slice(0, 5)
-    .map((c: any, idx: number) => ({
-      id: String(c.id || `card_${idx + 1}`),
-      title: String(c.title || `Finding ${idx + 1}`).slice(0, 90),
-      subtitle: c.subtitle ? String(c.subtitle).slice(0, 90) : undefined,
-      summary: String(c.summary || '').slice(0, 420),
-      details: Array.isArray(c.details)
-        ? c.details.slice(0, 5).map((d: any) => String(d).slice(0, 220))
-        : undefined,
-      kind: ['insight', 'statistics', 'comparison', 'timeline', 'diagram', 'map', 'conclusion', 'sources'].includes(c.kind)
-        ? c.kind
-        : 'insight',
-      verification: normalizeVerification(c.verification),
-      metrics: Array.isArray(c.metrics)
-        ? c.metrics.slice(0, 4).map((m: any) => ({
-            label: String(m.label || 'Metric').slice(0, 50),
-            value: String(m.value ?? '—').slice(0, 40),
-            unit: m.unit ? String(m.unit).slice(0, 20) : undefined,
-            delta: m.delta ? String(m.delta).slice(0, 24) : undefined,
-            status: normalizeVerification(m.status),
-            sourceIndex: typeof m.sourceIndex === 'number' ? m.sourceIndex : undefined,
-            note: m.note ? String(m.note).slice(0, 120) : undefined,
+    .slice(0, 6)
+    .map((c: any, idx: number) => {
+      const normalizedKind = validCardKinds.includes(c.kind) ? c.kind : 'insight';
+      const normalizedExplanationKind = validExplanationKinds.includes(c.explanationKind)
+        ? c.explanationKind
+        : normalizedKind === 'statistics'
+        ? 'data'
+        : normalizedKind === 'diagram'
+        ? 'process'
+        : normalizedKind === 'conclusion'
+        ? 'insight'
+        : validExplanationKinds.includes(normalizedKind)
+        ? normalizedKind
+        : 'concept';
+
+      const derivedCategory = validCardCategories.includes(c.cardCategory)
+        ? c.cardCategory
+        : normalizedKind === 'statistics'
+        ? 'data'
+        : normalizedKind === 'comparison'
+        ? 'comparison'
+        : normalizedKind === 'sources' || normalizedKind === 'evidence'
+        ? 'source'
+        : normalizedKind === 'conclusion'
+        ? 'summary'
+        : normalizedKind === 'concept' || normalizedKind === 'process'
+        ? 'concept'
+        : 'research';
+
+      const processStages = Array.isArray(c.processStages)
+        ? c.processStages.slice(0, 6).map((st: any, sIdx: number) => ({
+            id: String(st.id || `stage_${idx}_${sIdx + 1}`),
+            stepNumber: typeof st.stepNumber === 'number' ? st.stepNumber : sIdx + 1,
+            title: String(st.title || `Step ${sIdx + 1}`).slice(0, 65),
+            detail: String(st.detail || '').slice(0, 260),
+            role: st.role ? String(st.role).slice(0, 40) : undefined,
+            inputs: st.inputs ? String(st.inputs).slice(0, 100) : undefined,
+            outputs: st.outputs ? String(st.outputs).slice(0, 100) : undefined,
+            connectsTo: Array.isArray(st.connectsTo) ? st.connectsTo.map(String) : undefined,
           }))
-        : undefined,
-      sourceIndices: Array.isArray(c.sourceIndices)
-        ? c.sourceIndices.filter((n: any) => typeof n === 'number')
-        : undefined,
-      spatialSlot: ['left', 'right', 'top-left', 'top-right', 'bottom'].includes(c.spatialSlot)
-        ? c.spatialSlot
-        : undefined,
-    }));
+        : undefined;
+
+      return {
+        id: String(c.id || `card_${idx + 1}`),
+        title: String(c.title || `Finding ${idx + 1}`).slice(0, 90),
+        subtitle: c.subtitle ? String(c.subtitle).slice(0, 90) : undefined,
+        summary: String(c.summary || '').slice(0, 680),
+        details: Array.isArray(c.details)
+          ? c.details.slice(0, 5).map((d: any) => String(d).slice(0, 280))
+          : undefined,
+        kind: normalizedKind,
+        cardCategory: derivedCategory,
+        explanationKind: normalizedExplanationKind,
+        sectionType: validSectionTypes.includes(c.sectionType) ? c.sectionType : undefined,
+        keyPoints: Array.isArray(c.keyPoints)
+          ? c.keyPoints.slice(0, 5).map((kp: any) => String(kp).slice(0, 240))
+          : undefined,
+        mechanismNote: c.mechanismNote ? String(c.mechanismNote).slice(0, 360) : undefined,
+        deeperInsights: Array.isArray(c.deeperInsights)
+          ? c.deeperInsights.slice(0, 4).map((ins: any) => String(ins).slice(0, 240))
+          : undefined,
+        exampleText: c.exampleText ? String(c.exampleText).slice(0, 400) : undefined,
+        processStages: processStages && processStages.length > 0 ? processStages : undefined,
+        connectsToCardIds: Array.isArray(c.connectsToCardIds)
+          ? c.connectsToCardIds.slice(0, 3).map(String)
+          : undefined,
+        speechSectionIndex:
+          typeof c.speechSectionIndex === 'number' ? c.speechSectionIndex : idx,
+        uncertaintyNote: c.uncertaintyNote ? String(c.uncertaintyNote).slice(0, 220) : undefined,
+        verification: normalizeVerification(c.verification),
+        metrics: Array.isArray(c.metrics)
+          ? c.metrics.slice(0, 4).map((m: any) => ({
+              label: String(m.label || 'Metric').slice(0, 50),
+              value: String(m.value ?? '—').slice(0, 40),
+              unit: m.unit ? String(m.unit).slice(0, 20) : undefined,
+              delta: m.delta ? String(m.delta).slice(0, 24) : undefined,
+              status: normalizeVerification(m.status),
+              sourceIndex: typeof m.sourceIndex === 'number' ? m.sourceIndex : undefined,
+              note: m.note ? String(m.note).slice(0, 120) : undefined,
+            }))
+          : undefined,
+        sourceIndices: Array.isArray(c.sourceIndices)
+          ? c.sourceIndices.filter((n: any) => typeof n === 'number')
+          : undefined,
+        spatialSlot: ['left', 'right', 'top-left', 'top-right', 'bottom'].includes(c.spatialSlot)
+          ? c.spatialSlot
+          : undefined,
+      };
+    });
 
   const chart =
     raw.chart && typeof raw.chart === 'object' && Array.isArray(raw.chart.data) && raw.chart.data.length > 0
@@ -278,7 +700,9 @@ function sanitizePresentationPayload(
         id: String(d.id || `node_${idx + 1}`),
         label: String(d.label || `Stage ${idx + 1}`).slice(0, 50),
         role: String(d.role || 'Component').slice(0, 40),
-        detail: d.detail ? String(d.detail).slice(0, 180) : undefined,
+        detail: d.detail ? String(d.detail).slice(0, 200) : undefined,
+        inputs: d.inputs ? String(d.inputs).slice(0, 90) : undefined,
+        outputs: d.outputs ? String(d.outputs).slice(0, 90) : undefined,
         connectsTo: Array.isArray(d.connectsTo) ? d.connectsTo.map(String) : undefined,
       }))
     : undefined;
@@ -299,7 +723,31 @@ function sanitizePresentationPayload(
         }))
     : undefined;
 
-  const availableViews: string[] = ['overview'];
+  const rawSpatialScene = SceneDataValidator.validateSpatialScene(raw.spatialScene);
+  const rawKnowledgeGraph = SceneDataValidator.validateKnowledgeGraph(raw.knowledgeGraph);
+
+  const validLayouts = ['news', 'research', 'data', 'comparison', 'explainer'];
+  const layoutType = validLayouts.includes(raw.layoutType)
+    ? raw.layoutType
+    : news.length > 0
+    ? 'news'
+    : cards.some((c: any) =>
+        ['concept', 'process', 'evidence', 'example'].includes(c.kind)
+      )
+    ? 'explainer'
+    : comparison
+    ? 'comparison'
+    : chart && chart.data.length > 0
+    ? 'data'
+    : 'research';
+
+  const availableViews: string[] = [];
+  if (news.length > 0) availableViews.push('news');
+  if (layoutType === 'explainer') availableViews.push('explainer');
+  availableViews.push('overview');
+  if (rawKnowledgeGraph && rawKnowledgeGraph.entities.length >= 2) {
+    availableViews.push('knowledge_graph');
+  }
   if ((chart && chart.data.length > 0) || cards.some((c: any) => c.kind === 'statistics' || (c.metrics && c.metrics.length > 0))) {
     availableViews.push('statistics');
   }
@@ -311,8 +759,22 @@ function sanitizePresentationPayload(
     availableViews.push('sources');
   }
 
-  const requestedActiveView = String(raw.activeView || 'overview');
-  const activeView = availableViews.includes(requestedActiveView) ? requestedActiveView : availableViews[0];
+  const requestedActiveView = String(
+    raw.activeView ||
+      (news.length > 0 ? 'news' : layoutType === 'explainer' ? 'explainer' : 'overview')
+  );
+  const activeView = availableViews.includes(requestedActiveView)
+    ? requestedActiveView
+    : availableViews[0];
+
+  const validDepths = ['quick', 'standard', 'deep'];
+  const explanationDepth = validDepths.includes(raw.explanationDepth)
+    ? raw.explanationDepth
+    : undefined;
+
+  const explainerSections = Array.isArray(raw.explainerSections)
+    ? raw.explainerSections.filter((s: any) => validSectionTypes.includes(s)).slice(0, 8)
+    : undefined;
 
   const dataMode =
     mergedSources.length > 0
@@ -324,22 +786,32 @@ function sanitizePresentationPayload(
   const notice =
     groundingNotice ||
     (mergedSources.length === 0
-      ? 'Live web citations were not attached; analytical figures marked as estimates reflect model knowledge.'
+      ? 'Analytical explanations and figures not tied to external URLs reflect verified context or model knowledge.'
       : undefined);
 
-  return {
+  const assembledPayload = {
     id: String(raw.id || `pres_${Date.now()}`),
     title: String(raw.title || 'Spatial Intelligence Brief').slice(0, 100),
     topic: String(raw.topic || raw.title || 'Analysis').slice(0, 80),
-    summary: String(raw.summary || '').slice(0, 320),
+    summary: String(raw.summary || '').slice(0, 340),
+    layoutType,
     activeView,
     availableViews,
+    ...(explanationDepth ? { explanationDepth } : {}),
+    ...(explainerSections && explainerSections.length > 0 ? { explainerSections } : {}),
+    ...(raw.sourceMode && ['research', 'document', 'concept'].includes(raw.sourceMode)
+      ? { sourceMode: raw.sourceMode }
+      : {}),
+    ...(raw.documentName ? { documentName: String(raw.documentName).slice(0, 90) } : {}),
+    ...(news.length > 0 ? { news } : {}),
     cards,
     chart: chart && chart.data.length > 0 ? chart : null,
     comparison,
     timeline,
     diagram,
     mapPoints,
+    ...(rawSpatialScene ? { spatialScene: rawSpatialScene } : {}),
+    ...(rawKnowledgeGraph ? { knowledgeGraph: rawKnowledgeGraph } : {}),
     sources: mergedSources,
     dataStatus: {
       mode: dataMode,
@@ -348,6 +820,8 @@ function sanitizePresentationPayload(
     },
     focusCardId: raw.focusCardId ? String(raw.focusCardId) : cards[0]?.id,
   };
+
+  return SpatialIntelligenceEngine.synthesizeSpatialPresentation(assembledPayload as any);
 }
 
 // Extract structured JSON from Gemini text output safely
@@ -369,10 +843,25 @@ function parseStructuredResponse(rawText: string | undefined, fallbackText: stri
   }
 
   const jsonMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = jsonMatch ? jsonMatch[1].trim() : cleaned;
+  let candidate = jsonMatch ? jsonMatch[1].trim() : cleaned;
 
+  let parsed: any = null;
   try {
-    const parsed = JSON.parse(candidate);
+    parsed = JSON.parse(candidate);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      candidate = cleaned.slice(firstBrace, lastBrace + 1);
+      try {
+        parsed = JSON.parse(candidate);
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+
+  if (parsed && typeof parsed === 'object') {
     const mode = parsed.mode === 'intelligence' ? 'intelligence' : 'companion';
     const validActions = ['open', 'update', 'close', 'focus_card', 'switch_view', 'keep'];
     const presentationAction = validActions.includes(parsed.presentationAction)
@@ -396,21 +885,23 @@ function parseStructuredResponse(rawText: string | undefined, fallbackText: stri
       requires_confirmation: Boolean(parsed.requires_confirmation),
       pending_action: parsed.pending_action || null,
     };
-  } catch {
-    return {
-      response: cleaned,
-      mode: 'companion' as const,
-      presentationAction: 'keep' as const,
-      presentation: null,
-      focusCardId: null,
-      targetView: null,
-      emotion: 'idle',
-      sentiment: 'neutral',
-      speaking_state: true,
-      requires_confirmation: false,
-    };
   }
+
+  return {
+    response: cleaned,
+    mode: 'companion' as const,
+    presentationAction: 'keep' as const,
+    presentation: null,
+    focusCardId: null,
+    targetView: null,
+    emotion: 'idle',
+    sentiment: 'neutral',
+    speaking_state: true,
+    requires_confirmation: false,
+  };
 }
+
+let ttsCooldownUntil = 0;
 
 // Generate speech audio via Gemini TTS (gemini-3.8-flash-lite-tts)
 async function synthesizeSpeechWav(
@@ -418,7 +909,7 @@ async function synthesizeSpeechWav(
   voiceName: string = 'Kore',
   emotion: string = 'happy'
 ): Promise<string | null> {
-  if (!ttsAi || !text.trim()) return null;
+  if (!ttsAi || !text.trim() || Date.now() < ttsCooldownUntil) return null;
 
   const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'];
   const selectedVoice = validVoices.includes(voiceName) ? voiceName : 'Kore';
@@ -435,7 +926,7 @@ async function synthesizeSpeechWav(
   };
 
   const abortController = new AbortController();
-  const timeoutId = setTimeout(() => abortController.abort(), 12000);
+  const timeoutId = setTimeout(() => abortController.abort(), 7500);
 
   try {
     const response = await ttsAi.models.generateContent({
@@ -467,12 +958,18 @@ async function synthesizeSpeechWav(
     const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
     return base64Audio || null;
   } catch (err: any) {
-    console.warn('[TTS] Gemini TTS unavailable, client can fall back to Web Speech:', err?.message || err);
+    const msg = String(err?.message || err);
+    if (err?.status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+      ttsCooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+    console.warn('[TTS] Gemini TTS unavailable, client using instant Web Speech:', msg.slice(0, 120));
     return null;
   } finally {
     clearTimeout(timeoutId);
   }
 }
+
+let searchGroundingCooldownUntil = 0;
 
 // Mastra Tool Definitions (Single Source of Truth for Agent Capabilities)
 const researchWebTool = createTool({
@@ -483,56 +980,65 @@ const researchWebTool = createTool({
   }),
   execute: async (inputData) => {
     if (!ai) return { error: 'Gemini API not initialized' };
+    const cacheKey = inputData.query.trim().toLowerCase().replace(/\s+/g, ' ');
+    const cached = getCached(researchCache, cacheKey);
+    if (cached) return { ...cached, cached: true };
+
+    if (Date.now() < searchGroundingCooldownUntil) {
+      return {
+        query: inputData.query,
+        groundingMode: 'model-knowledge',
+        notice: 'Live Google Search grounding is temporarily on quota cooldown; synthesized using Gemini knowledge.',
+        summary: '',
+        sources: [],
+      };
+    }
+
     try {
-      const { result: searchResp } = await callWithResilience(
-        'researchWebSearch',
-        (model, abortSignal) =>
-          ai.models.generateContent({
-            model,
-            contents: inputData.query,
-            config: {
-              abortSignal,
-              tools: [{ googleSearch: {} }],
-              ...(model.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-            },
-          }),
-        CHAT_MODEL_CHAIN,
-        20000
-      );
+      const searchAbort = new AbortController();
+      const searchTimer = setTimeout(() => searchAbort.abort(), 8000);
+      const searchModel = buildHealthyModelChain(FAST_MODEL_CHAIN)[0] || FAST_MODEL_CHAIN[0];
+      let searchResp: GenerateContentResponse;
+      try {
+        searchResp = await ai.models.generateContent({
+          model: searchModel,
+          contents: inputData.query,
+          config: {
+            abortSignal: searchAbort.signal,
+            tools: [{ googleSearch: {} }],
+            ...(searchModel.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+          },
+        });
+      } finally {
+        clearTimeout(searchTimer);
+      }
       const chunks = searchResp.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
       const sources = chunks
         .map((c: any) => (c.web ? { title: c.web.title, url: c.web.uri } : null))
         .filter(Boolean)
         .slice(0, 4);
-      return {
+      const payload = {
         query: inputData.query,
         groundingMode: 'google-search',
         summary: searchResp.text || 'Search completed.',
         sources,
       };
+      setCached(researchCache, cacheKey, payload, 3 * 60 * 1000);
+      return payload;
     } catch (searchErr: any) {
-      // Honest fallback to Gemini model synthesis if live search quota is limited
-      const { result } = await callWithResilience(
-        'researchWebFallback',
-        (model, abortSignal) =>
-          ai.models.generateContent({
-            model,
-            contents: `Provide a concise, factual research briefing on: ${inputData.query}`,
-            config: {
-              abortSignal,
-              ...(model.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-            },
-          }),
-        CHAT_MODEL_CHAIN,
-        20000
-      );
-      return {
+      if (isQuotaExhaustedError(searchErr)) {
+        searchGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
+      }
+      // Return directly without issuing a duplicate fallback generateContent request so main stream handles synthesis in a single call
+      const fallbackPayload = {
         query: inputData.query,
         groundingMode: 'model-knowledge',
         notice: 'Live Google Search grounding unavailable on current quota; synthesized using Gemini knowledge.',
-        summary: result.text || 'No summary generated.',
+        summary: '',
         sources: [],
       };
+      setCached(researchCache, cacheKey, fallbackPayload, 90 * 1000);
+      return fallbackPayload;
     }
   },
 });
@@ -783,6 +1289,8 @@ app.post('/api/assistant/message', async (req, res) => {
       attachment = null,
       intentHint = null,
       presentationContext = null,
+      explainerMode = false,
+      explanationDepth = 'standard',
     } = req.body;
     if (!ai) {
       return res.status(500).json({ error: 'Gemini API key is not configured on the server.' });
@@ -794,75 +1302,106 @@ app.post('/api/assistant/message', async (req, res) => {
     const activePresentationContext =
       presentationContext && typeof presentationContext === 'object' ? presentationContext : null;
     const clientIntent = intentHint && typeof intentHint === 'object' ? intentHint : null;
+    const effectiveDepth =
+      clientIntent?.requestedDepth ||
+      explanationDepth ||
+      activePresentationContext?.explanationDepth ||
+      'standard';
 
-    const systemInstruction = `You are FACE AI, a minimalist, intelligent, face-led digital companion with an adaptive Spatial Presentation Environment.
-You seamlessly choose between two communication modes based on whether visual spatial information genuinely adds value:
+    const systemInstruction = `You are FACE AI, a realistic 3D robotic personal companion with an Intelligent Visual Explainer & Spatial Research Presentation Environment.
+You automatically transition between two experiences:
 
-1. "companion" MODE (Face-Only Close-Up):
-   - Use for greetings, casual conversation, everyday questions, opinions, short explanations, personal check-ins, and conceptual definitions (e.g., "What is artificial intelligence?").
-   - Set "mode": "companion" and "presentation": null. Keep spoken reply crisp, natural, and human (1–3 sentences).
-   - If the user asks to close the presentation, return to normal conversation, or changes subject to casual chat, set "mode": "companion" and "presentationAction": "close".
+1. "companion" MODE (Close-Up 3D Face):
+   - Use ONLY for greetings, casual dialogue, personal check-ins, and explicit close/dismissal commands.
+   - Set "mode": "companion" and "presentation": null. Keep spoken reply concise, warm, and natural (1–3 sentences).
 
-2. "intelligence" MODE (Pulled-Back Spatial Presenter):
-   - Use ONLY when visual structure genuinely helps: real-world research, market intelligence, company/product comparisons, statistics/charts, business/financial analysis, timelines, architecture diagrams, geographic distributions, or multi-part structured reports.
-   - Do NOT trigger intelligence mode just because a text answer is slightly long.
-   - Whenever current information, market data, statistics, or company comparisons are requested (or clientIntent.requiresRealWorldResearch is true), YOU MUST call the "researchWeb" tool first to retrieve real-world data and citations.
-   - STRICT HONESTY RULE: Never fabricate numbers, statistics, market shares, dates, or URLs. Mark numbers "verified" ONLY if supported by retrieved researchWeb results (and link sourceIndex to the sources array). Otherwise mark as "estimate" or omit unavailable figures and note the limitation in your spoken explanation.
-   - Choose ONLY the visual formats that fit the request (e.g., comparison + chart for comparing companies; timeline for chronology; mapPoints with real lat/lng ONLY when geographically relevant). Populate 2–4 concise, scannable cards placed across spatial slots ("left", "right", "top-left", "top-right", "bottom").
-   - Speak as an active presenter: briefly explain the key finding and direct attention to the cards/charts on screen without reading every raw table row aloud.
+2. "intelligence" MODE (Full-Body Pulled-Back 3D Presenter):
+   - Use whenever structured visual presentation helps, INCLUDING the INTELLIGENT EXPLAINER ("layoutType": "explainer", "activeView": "explainer"), News ("news"), Data ("data"), Comparison ("comparison"), or Research ("research").
+   - When Intent Hint has "isExplainerRequest": true OR "explainerMode" is true OR an attachment is provided:
+     * Deliver a genuinely deeper, educational teaching experience — NOT a shallow 2-sentence summary!
+     * Set "mode": "intelligence", "layoutType": "explainer", "activeView": "explainer", "explanationDepth": "${effectiveDepth}".
+     * Choose ONLY the pedagogical "explainerSections" that serve this topic (adapt, never pad artificially) from: ["context", "overview", "how_it_works", "mechanisms", "visual_breakdown", "examples", "deeper_insights", "evidence", "conclusion"].
+     * Adapt richness & spoken depth strictly to "${effectiveDepth}":
+       - "quick": 2–3 crisp high-clarity cards (Foundation concept + Key mechanism/Example). Spoken "response": 2–3 clear sentences.
+       - "standard": 4 focused interactive cards (Foundation/Concept, Step-by-step Process, Underlying Mechanism & Example, Synthesis/Insight) + interactive "diagram" (3–4 connected stages) OR "chart"/"comparison" when genuinely clarifying. Spoken "response": 4–6 clear teaching sentences synchronized to cards.
+       - "deep": 5–6 deep structured interactive cards covering Context & Foundation, Step-by-Step Breakdown ("processStages"), Underlying Causal Mechanisms ("why not just what" via "mechanismNote"), Quantitative/Comparative Evidence ("chart" or "comparison"), Concrete Real-World Example ("exampleText"), and Deeper Insights/Trade-offs/Limitations ("deeperInsights") + connected "diagram" (4–5 stages with inputs/outputs). Spoken "response": 6–10 well-paced, crystal-clear spoken teaching sentences walking step-by-step through the topic!
+     * Assign "cardCategory": "research" | "data" | "concept" | "comparison" | "summary" | "source" and "connectsToCardIds" so 3D cards link meaningfully in space.
+     * On "process" cards, include "processStages" ([{ "id": "s1", "stepNumber": 1, "title": "...", "detail": "...", "inputs": "...", "outputs": "..." }]).
+     * Include "keyPoints" (2–4 crisp bullets), "mechanismNote" (why the mechanism works), "deeperInsights" (edge cases/trade-offs), and "exampleText" where helpful, plus "speechSectionIndex" (0, 1, 2...) matching the spoken sentence order.
+     * If explaining an attached file/image, set "sourceMode": "document" and "documentName" to the filename, and ground every point directly in the attachment content.
+   - For "news": Populate "news" (1–4 real articles from [SOURCES]) + concise cards. NEVER fabricate URLs, headlines, dates, or images.
+   - STRICT HONESTY RULE: Never fabricate facts, statistics, headlines, dates, URLs, or image URLs (NEVER output example.com or placeholder URLs). Mark figures "verified" ONLY when grounded by retrieved researchWeb sources or user attachment; otherwise mark "estimate".
+   - Structure "response" cleanly sentence-by-sentence matching card "speechSectionIndex" order so voice, active card highlights, and 3D robot gestures stay synchronized!
 
-3. FOLLOW-UPS ON ACTIVE PRESENTATION:
+3. FOLLOW-UPS & DEPTH SHIFTS:
    - Active Presentation Context: ${JSON.stringify(activePresentationContext || { currentMode: 'companion' })}
    - Client Intent Hint: ${JSON.stringify(clientIntent || {})}
-   - If the user asks about the displayed chart, card, numbers, or sources (e.g., "What does this chart mean?", "Explain this card", "Show the sources"), keep "mode": "intelligence", reference the selected chart point or card directly in your spoken explanation, and set "presentationAction": "keep" or "switch_view" (with "targetView") or "focus_card" (with "focusCardId") without discarding the deck unless updating it ("presentationAction": "update").
+   - Explainer Mode Active: ${Boolean(explainerMode)}, Depth: ${effectiveDepth}
 
 IMPORTANT OUTPUT FORMAT:
-After completing any needed tool calls, return ONLY valid JSON with this structure:
+Return ONLY valid JSON:
 {
-  "response": "Natural conversational or presenter reply to speak aloud.",
+  "response": "Natural spoken presenter/companion response (1-3 sentences for companion, 4-10 structured teaching sentences for Explainer depending on depth).",
   "mode": "companion | intelligence",
   "presentationAction": "open | update | close | focus_card | switch_view | keep",
-  "targetView": "overview | statistics | comparison | timeline | diagram | map | sources (optional)",
-  "focusCardId": "card id to highlight (optional)",
+  "targetView": "explainer | overview | news | statistics | comparison | timeline | diagram | map | sources (optional)",
+  "focusCardId": "card or news id to highlight (optional)",
   "presentation": {
-    "title": "Concise presentation title",
+    "title": "Presentation title",
     "topic": "Short topic label",
     "summary": "1-2 sentence executive synthesis",
-    "activeView": "overview | statistics | comparison | timeline | diagram | map | sources",
+    "layoutType": "explainer | news | research | data | comparison",
+    "activeView": "explainer | overview | news | statistics | comparison | timeline | diagram | map | sources",
+    "explanationDepth": "quick | standard | deep",
+    "explainerSections": ["context", "overview", "how_it_works", "mechanisms", "visual_breakdown", "examples", "deeper_insights", "conclusion"],
+    "sourceMode": "research | document | concept",
+    "documentName": "optional filename",
+    "news": [],
     "cards": [
       {
         "id": "card_1",
         "title": "Card title",
-        "subtitle": "Optional concise kicker",
-        "summary": "Clear key finding in 1-2 sentences",
-        "details": ["Supporting point 1", "Supporting point 2"],
-        "kind": "insight | statistics | comparison | timeline | diagram | map | conclusion",
+        "subtitle": "Concise kicker",
+        "summary": "Clear explanation (2-3 crisp sentences)",
+        "kind": "concept | process | insight | statistics | comparison | timeline | diagram | evidence | example | conclusion",
+        "cardCategory": "research | data | concept | comparison | summary | source",
+        "explanationKind": "concept | process | data | comparison | timeline | evidence | example | insight",
+        "sectionType": "context | overview | how_it_works | mechanisms | key_points | visual_breakdown | examples | deeper_insights | evidence | conclusion",
+        "keyPoints": ["Key point 1", "Key point 2"],
+        "mechanismNote": "Why this works underneath the surface",
+        "deeperInsights": ["Important nuance, trade-off, or limitation"],
+        "exampleText": "Optional concrete real-world example",
+        "processStages": [{ "id": "st_1", "stepNumber": 1, "title": "Stage title", "detail": "What happens", "inputs": "Input", "outputs": "Output" }],
+        "connectsToCardIds": ["card_2"],
+        "details": ["Supporting detail 1"],
+        "speechSectionIndex": 0,
         "verification": "verified | estimate | unavailable",
         "spatialSlot": "left | right | top-left | top-right | bottom",
         "metrics": [{ "label": "Metric", "value": "42%", "unit": "share", "delta": "+4%", "status": "verified | estimate", "sourceIndex": 0 }]
       }
     ],
-    "chart": {
-      "title": "Chart title",
-      "subtitle": "Units & scope",
-      "kind": "bar | line | comparison_bar",
-      "yAxisLabel": "Unit",
-      "takeaway": "One-sentence key takeaway",
-      "data": [{ "id": "pt_1", "label": "Label", "value": 42, "formattedValue": "42%", "note": "Context for this data point", "status": "verified | estimate", "sourceIndex": 0 }]
+    "chart": null,
+    "comparison": null,
+    "timeline": null,
+    "diagram": [{ "id": "node_1", "label": "Stage 1", "role": "Input", "detail": "Mechanism detail", "inputs": "Raw signal", "outputs": "Encoded vector", "connectsTo": ["node_2"] }],
+    "mapPoints": null,
+    "spatialScene": {
+      "communicationMethod": "conversation | info_cards | interactive_diagram | knowledge_graph | 3d_model | data_visualization | simulation | guided_presentation | step_demonstration",
+      "templateId": "electric_vehicle | solar_system_gravity | pendulum_mechanics | wave_interference | harmonic_surface | neural_pipeline | molecular_helix | strategy_equilibrium | timeline_chain | concept_cluster",
+      "domain": "physics | math | business | technology | biology | research | general",
+      "title": "Scene title",
+      "components": [{ "id": "comp_1", "name": "Component name", "role": "Role", "description": "How it participates in the system", "partKey": "comp_1", "connectsTo": ["comp_2"] }]
     },
-    "comparison": {
-      "title": "Comparison title",
-      "columns": ["Attribute", "Entity A", "Entity B"],
-      "rows": [{ "attribute": "Focus", "values": ["Focus", "Val A", "Val B"], "winnerIndex": 1, "status": "verified | estimate" }],
-      "summary": "Brief takeaway"
+    "knowledgeGraph": {
+      "title": "Concept & Relationship Graph",
+      "entities": [{ "id": "e1", "name": "Entity", "description": "What it is", "category": "Concept", "relatedIds": ["e2"] }],
+      "relations": [{ "id": "r1", "fromId": "e1", "toId": "e2", "label": "drives", "mechanism": "How e1 affects e2" }]
     },
-    "timeline": [{ "dateOrStep": "2025", "title": "Milestone", "detail": "Concise detail", "status": "verified | estimate" }],
-    "diagram": [{ "id": "n1", "label": "Stage", "role": "Role", "detail": "Brief detail", "connectsTo": ["n2"] }],
-    "mapPoints": [{ "name": "City/Country", "region": "Region", "lat": 37.77, "lng": -122.41, "metricLabel": "Hub", "detail": "Geographic finding" }],
-    "sources": [{ "title": "Source title", "url": "https://..." }]
+    "sources": [{ "title": "Source title", "url": "https://...", "publisher": "Publisher", "publishedDate": "Date" }]
   }
 }
-Omit unused optional presentation subfields (set them to null) and set "presentation": null whenever "mode" is "companion".
+Set "presentation": null whenever "mode" is "companion".
+Select "spatialScene.templateId" accurately for physical/engineering/scientific topics (for example "electric_vehicle" when explaining electric vehicles/EV drivetrains with battery/inverter/motor/drivetrain components, "solar_system_gravity" for orbital/gravity mechanics, "wave_interference" or "harmonic_surface" for wave/math topics, "neural_pipeline" for software/AI architecture, "molecular_helix" for biology/genetics). Populate "knowledgeGraph" strictly with verified entities and relationships present in this response—never fabricate sources or URLs.
 
 User Profile: ${JSON.stringify(userContext?.profile || {})}
 Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
@@ -872,6 +1411,60 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
       parts: [{ text: String(m.content || '') }],
     }));
     const lastMessage = String(messages[messages.length - 1]?.content || '');
+
+    // Fast path for lightweight companion dialogue without tools/attachments/explainer
+    if (
+      isSimpleFastCompanionTurn(
+        lastMessage,
+        clientIntent,
+        attachment,
+        activePresentationContext,
+        Boolean(explainerMode)
+      )
+    ) {
+      const fastPrompt = `You are FACE AI, a calm, intelligent, empathetic 3D companion speaking face-to-face with the user. Answer naturally and concisely in 1–3 clear sentences without markdown formatting.`;
+      const { result: fastResp, modelUsed } = await callWithResilience(
+        'fastCompanionMessage',
+        (model, abortSignal) =>
+          ai.models.generateContent({
+            model,
+            contents: [...history, { role: 'user', parts: [{ text: lastMessage }] }],
+            config: {
+              abortSignal,
+              systemInstruction: fastPrompt,
+              ...(model.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            },
+          }),
+        FAST_MODEL_CHAIN,
+        9000
+      );
+
+      const responseText = (fastResp.text || '').trim() || "I'm right here with you. How can I help?";
+      let audioBase64: string | null = null;
+      if (includeAudio) {
+        audioBase64 = await synthesizeSpeechWav(responseText, voiceName, 'idle');
+      }
+
+      return res.json({
+        response: responseText,
+        mode: 'companion',
+        presentationAction: 'keep',
+        presentation: null,
+        focusCardId: null,
+        targetView: null,
+        emotion: 'idle',
+        sentiment: 'neutral',
+        speaking_state: true,
+        requires_confirmation: false,
+        modelUsed,
+        toolCalls: [],
+        memoryMutations: [],
+        taskMutations: [],
+        researchSources: [],
+        tasks: getUserTasks(userKey),
+        audioBase64,
+      });
+    }
 
     let outgoingMessage: string | any[] = lastMessage;
     if (attachment && typeof attachment === 'object') {
@@ -894,11 +1487,18 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
     const memoryMutations: Array<{ action: 'add'; fact: string; category: string }> = [];
     const taskMutations: Array<{ action: 'create' | 'update'; task: ServerTask }> = [];
     let pendingAction: any = null;
-    let collectedResearchSources: Array<{ title: string; url: string }> = [];
+    let collectedResearchSources: Array<{
+      title: string;
+      url: string;
+      publisher?: string;
+      publishedDate?: string;
+      imageUrl?: string;
+    }> = [];
+    const verifiedImageSet = new Set<string>();
     let researchGroundingMode: 'live-search' | 'model-knowledge' | 'none' = 'none';
     let researchGroundingNotice: string | undefined;
 
-    // Proactively gather real-world search grounding before composing spatial intelligence
+    // Proactively gather real-world search grounding before composing spatial intelligence / news
     if (clientIntent?.requiresRealWorldResearch && typeof outgoingMessage === 'string' && lastMessage.trim()) {
       try {
         const preResearch = await researchWebTool.execute!({ query: lastMessage }, {} as any);
@@ -912,10 +1512,31 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
             researchGroundingMode = 'model-knowledge';
             researchGroundingNotice = (preResearch as any).notice;
           }
+
+          if (
+            (clientIntent?.preferredLayout === 'news' || clientIntent?.requestedView === 'news') &&
+            collectedResearchSources.length > 0
+          ) {
+            const enriched = await Promise.all(
+              collectedResearchSources.slice(0, 3).map(async (src) => {
+                const meta = await fetchVerifiedArticleMetadata(src.url);
+                if (meta.imageUrl) verifiedImageSet.add(meta.imageUrl);
+                return { ...src, ...meta };
+              })
+            );
+            collectedResearchSources = [
+              ...enriched,
+              ...collectedResearchSources.slice(3),
+            ];
+          }
+
           toolCallsLog.push({ tool: 'researchWeb', args: { query: lastMessage }, status: 'completed', result: preResearch });
           const summaryBlock = String((preResearch as any).summary || '').slice(0, 2600);
           const sourceLines = collectedResearchSources
-            .map((s, idx) => `[${idx}] ${s.title} — ${s.url}`)
+            .map(
+              (s, idx) =>
+                `[${idx}] ${s.title} — ${s.url}${s.publisher ? ` (Publisher: ${s.publisher})` : ''}${s.publishedDate ? ` (Date: ${s.publishedDate})` : ''}${s.imageUrl ? ` (VerifiedImage: ${s.imageUrl})` : ''}`
+            )
             .join('\n');
           outgoingMessage = `${lastMessage}\n\n[RETRIEVED REAL-WORLD RESEARCH (${researchGroundingMode})]\n${summaryBlock}${sourceLines ? `\n\n[SOURCES]\n${sourceLines}` : ''}`;
         }
@@ -924,6 +1545,13 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
         researchGroundingNotice = 'Live web search was temporarily unavailable; analytical estimates are labeled accordingly.';
       }
     }
+
+    const activeModelChain =
+      clientIntent?.recommendedMode === 'intelligence' && !clientIntent?.requiresRealWorldResearch
+        ? FAST_MODEL_CHAIN
+        : clientIntent?.requiresRealWorldResearch && collectedResearchSources.length > 0
+        ? FAST_MODEL_CHAIN
+        : CHAT_MODEL_CHAIN;
 
     const { result: finalRawResponse, modelUsed } = await callWithResilience(
       'assistantChat',
@@ -1037,8 +1665,8 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
                         ...(innerModel.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
                       },
                     }),
-                  CHAT_MODEL_CHAIN,
-                  20000
+                  FAST_MODEL_CHAIN,
+                  14000
                 );
                 toolResult = { url: args.url, summary: urlRes.text || 'Unable to extract content.' };
               } else if (name === 'requestSensitiveAction') {
@@ -1081,8 +1709,8 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
 
         return response;
       },
-      CHAT_MODEL_CHAIN,
-      45000
+      activeModelChain,
+      28000
     );
 
     const parsed = parseStructuredResponse(
@@ -1102,7 +1730,8 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
             parsed.presentation,
             collectedResearchSources,
             researchGroundingMode,
-            researchGroundingNotice
+            researchGroundingNotice,
+            verifiedImageSet.size > 0 ? verifiedImageSet : undefined
           )
         : null;
 
@@ -1143,6 +1772,674 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
   } catch (err: any) {
     console.error('[AgentLifecycle] Error:', err);
     res.status(500).json({ error: err?.message || 'Internal server error processing AI message.' });
+  }
+});
+
+// Low-latency Server-Sent Events (SSE) streaming endpoint for sub-second first response & sentence-level voice start
+app.post('/api/assistant/stream', async (req, res) => {
+  const startedAt = Date.now();
+  const userKey = req.body?.userId || req.body?.userContext?.profile?.email || 'guest';
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
+  });
+
+  const emit = (event: Record<string, any>) => {
+    if (clientClosed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+
+  try {
+    const {
+      messages,
+      userContext,
+      attachment = null,
+      intentHint = null,
+      presentationContext = null,
+      explainerMode = false,
+      explanationDepth = 'standard',
+    } = req.body || {};
+
+    if (!ai) {
+      emit({ type: 'error', error: 'Gemini API key is not configured on the server.' });
+      return res.end();
+    }
+    if (!Array.isArray(messages) || messages.length === 0) {
+      emit({ type: 'error', error: 'Messages array is required.' });
+      return res.end();
+    }
+
+    const activePresentationContext =
+      presentationContext && typeof presentationContext === 'object' ? presentationContext : null;
+    const clientIntent = intentHint && typeof intentHint === 'object' ? intentHint : null;
+    const effectiveDepth =
+      clientIntent?.requestedDepth ||
+      explanationDepth ||
+      activePresentationContext?.explanationDepth ||
+      'standard';
+    const isExplainerTurn =
+      clientIntent?.recommendedMode !== 'companion' &&
+      Boolean(
+        clientIntent?.isExplainerRequest ||
+          explainerMode ||
+          activePresentationContext?.explainerActive ||
+          attachment
+      );
+    const history = messages.slice(0, -1).map((m: any) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: String(m.content || '') }],
+    }));
+    const lastMessage = String(messages[messages.length - 1]?.content || '');
+
+    const emitSentencesFrom = (
+      textDelta: string,
+      sentenceBuf: { text: string; count: number }
+    ) => {
+      sentenceBuf.text += textDelta;
+      // Split at natural sentence boundaries as soon as >= 18 chars accumulate
+      let match: RegExpMatchArray | null;
+      while ((match = sentenceBuf.text.match(/^([\s\S]{16,}?[.!?])(?:\s+|$)/))) {
+        const sentence = match[1].trim();
+        sentenceBuf.text = sentenceBuf.text.slice(match[0].length);
+        if (sentence) {
+          emit({
+            type: 'sentence_ready',
+            sentence,
+            index: sentenceBuf.count++,
+            elapsedMs: Date.now() - startedAt,
+          });
+        }
+      }
+    };
+
+    // =========================================================================
+    // PATH A: ULTRA-FAST COMPANION STREAM (Lightweight model, raw token stream)
+    // =========================================================================
+    if (
+      isSimpleFastCompanionTurn(
+        lastMessage,
+        clientIntent,
+        attachment,
+        activePresentationContext,
+        Boolean(explainerMode)
+      )
+    ) {
+      emit({ type: 'ack', tier: 'fast-companion', elapsedMs: Date.now() - startedAt });
+      const fastPrompt = `You are FACE AI, a calm, intelligent, attentive 3D companion looking directly at the user. Reply naturally and concisely in 1–3 clear spoken sentences with zero markdown or bullet lists.`;
+
+      const sentenceBuf = { text: '', count: 0 };
+      let fullText = '';
+      let modelUsed = FAST_MODEL_CHAIN[0];
+      let lastFastErr: any = null;
+
+      const fastCandidates = buildHealthyModelChain(FAST_MODEL_CHAIN);
+      const fastAttempts =
+        fastCandidates.length > 0
+          ? [fastCandidates[0], fastCandidates[0], ...fastCandidates.slice(1)]
+          : [...FAST_MODEL_CHAIN, FAST_MODEL_CHAIN[0]];
+      if (fastAttempts.length < 3) {
+        fastAttempts.push(fastAttempts[0]);
+      }
+
+      let prevFastTimedOut = false;
+
+      for (let i = 0; i < fastAttempts.length; i++) {
+        const candidate = fastAttempts[i];
+        if (clientClosed) break;
+        if ((modelCooldownUntil.get(candidate) || 0) > Date.now() && i > 0) continue;
+
+        const innerAbort = new AbortController();
+        const timeoutMs = i + 1 < fastAttempts.length ? 6500 : 12000;
+        const timeoutId = setTimeout(() => innerAbort.abort(), timeoutMs);
+        const onOuterAbort = () => innerAbort.abort();
+        abortController.signal.addEventListener('abort', onOuterAbort);
+        const allowEmitFast = !fullText.trim();
+        const useUnary = i > 0 && (prevFastTimedOut || i === fastAttempts.length - 1);
+
+        try {
+          if (useUnary) {
+            const unaryResp = await ai.models.generateContent({
+              model: candidate,
+              contents: [...history, { role: 'user', parts: [{ text: lastMessage }] }],
+              config: {
+                abortSignal: innerAbort.signal,
+                systemInstruction: fastPrompt,
+                ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+              },
+            });
+            const text = (unaryResp.text || '').trim();
+            if (text && allowEmitFast) {
+              fullText = text;
+              emit({ type: 'text_delta', delta: text, elapsedMs: Date.now() - startedAt });
+              emitSentencesFrom(text, sentenceBuf);
+            }
+          } else {
+            const stream = await ai.models.generateContentStream({
+              model: candidate,
+              contents: [...history, { role: 'user', parts: [{ text: lastMessage }] }],
+              config: {
+                abortSignal: innerAbort.signal,
+                systemInstruction: fastPrompt,
+                ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+              },
+            });
+
+            for await (const chunk of stream) {
+              const delta = chunk.text || '';
+              if (delta) {
+                fullText += delta;
+                if (allowEmitFast) {
+                  emit({ type: 'text_delta', delta, elapsedMs: Date.now() - startedAt });
+                  emitSentencesFrom(delta, sentenceBuf);
+                }
+              }
+            }
+          }
+          modelUsed = candidate;
+          modelCooldownUntil.delete(candidate);
+          clearTimeout(timeoutId);
+          abortController.signal.removeEventListener('abort', onOuterAbort);
+          if (fullText.trim()) break;
+        } catch (err: any) {
+          if (!lastFastErr || !isDailyQuotaExhaustedError(err)) {
+            lastFastErr = err;
+          }
+          clearTimeout(timeoutId);
+          abortController.signal.removeEventListener('abort', onOuterAbort);
+          const msg = String(err?.message || err);
+          const timedOut = msg.includes('timed out') || msg.includes('aborted');
+          prevFastTimedOut = timedOut;
+          const dailyQuotaHit = isDailyQuotaExhaustedError(err);
+          const quotaHit = isQuotaExhaustedError(err);
+          recordModelFailure(candidate, err, timedOut);
+          console.warn(`[StreamFast] ${candidate} failed:`, msg.slice(0, 140));
+          if (dailyQuotaHit && i + 1 < fastAttempts.length && fastAttempts[i + 1] === candidate) {
+            i++;
+          } else if (dailyQuotaHit && candidate !== FALLBACK_CHAT_MODEL && fastAttempts.length < 4) {
+            fastAttempts.push(FALLBACK_CHAT_MODEL);
+          }
+          await new Promise((r) => setTimeout(r, quotaHit ? 650 : 300));
+        }
+      }
+
+      if (!fullText.trim() && lastFastErr && !clientClosed) {
+        const errText = String(lastFastErr?.message || lastFastErr);
+        const isHighDemand = errText.includes('503') || errText.includes('UNAVAILABLE') || errText.includes('high demand');
+        const msg = isQuotaExhaustedError(lastFastErr)
+          ? 'Gemini API request quota has been reached for now. Please retry shortly or select a billing-enabled key in Settings > Secrets.'
+          : isHighDemand
+          ? 'The AI model is experiencing temporary high demand right now. Please try again in a moment.'
+          : 'The assistant is temporarily busy. Please try again in a moment.';
+        emit({ type: 'error', error: msg });
+        return res.end();
+      }
+
+      if (sentenceBuf.text.trim()) {
+        emit({
+          type: 'sentence_ready',
+          sentence: sentenceBuf.text.trim(),
+          index: sentenceBuf.count++,
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+
+      const finalResponse = fullText.trim();
+      emit({
+        type: 'done',
+        response: finalResponse,
+        mode: 'companion',
+        presentationAction: 'keep',
+        presentation: null,
+        focusCardId: null,
+        targetView: null,
+        modelUsed,
+        latencyMs: Date.now() - startedAt,
+      });
+      return res.end();
+    }
+
+    // =========================================================================
+    // PATH B: PROGRESSIVE GROUNDED INTELLIGENCE / NEWS / TOOL STREAM
+    // =========================================================================
+    emit({ type: 'ack', tier: 'intelligence', elapsedMs: Date.now() - startedAt });
+
+    let outgoingMessage: string | any[] = lastMessage;
+    if (attachment && typeof attachment === 'object') {
+      if (attachment.kind === 'image' && attachment.dataBase64) {
+        outgoingMessage = [
+          { text: lastMessage || `Please inspect this attached image (${attachment.name || 'image'}).` },
+          {
+            inlineData: {
+              mimeType: String(attachment.mimeType || 'image/png'),
+              data: String(attachment.dataBase64),
+            },
+          },
+        ];
+      } else if (attachment.kind === 'text' && attachment.textContent) {
+        outgoingMessage = `[Attached file: ${String(attachment.name || 'document')}]\n${String(attachment.textContent).slice(0, 12000)}\n\nUser message: ${lastMessage || 'Please review this attached file.'}`;
+      }
+    }
+
+    let collectedResearchSources: Array<{
+      title: string;
+      url: string;
+      publisher?: string;
+      publishedDate?: string;
+      imageUrl?: string;
+    }> = [];
+    const verifiedImageSet = new Set<string>();
+    let researchGroundingMode: 'live-search' | 'model-knowledge' | 'none' = 'none';
+    let researchGroundingNotice: string | undefined;
+    let pendingMetaPromise: Promise<Array<{ url: string; publisher?: string; publishedDate?: string; imageUrl?: string }>> | null = null;
+
+    if (clientIntent?.requiresRealWorldResearch && typeof outgoingMessage === 'string' && lastMessage.trim()) {
+      emit({ type: 'status', phase: 'searching', message: 'Searching live sources' });
+      try {
+        const preResearch = await researchWebTool.execute!({ query: lastMessage }, {} as any);
+        if (preResearch && typeof preResearch === 'object') {
+          if (Array.isArray((preResearch as any).sources)) {
+            collectedResearchSources = (preResearch as any).sources;
+          }
+          if ((preResearch as any).groundingMode === 'google-search') {
+            researchGroundingMode = 'live-search';
+          } else if ((preResearch as any).groundingMode === 'model-knowledge') {
+            researchGroundingMode = 'model-knowledge';
+            researchGroundingNotice = (preResearch as any).notice;
+          }
+
+          emit({
+            type: 'sources_preview',
+            sources: collectedResearchSources,
+            groundingMode: researchGroundingMode,
+            elapsedMs: Date.now() - startedAt,
+          });
+
+          // Launch verified OpenGraph metadata fetch in parallel (never blocks response stream > 550ms)
+          if (
+            (clientIntent?.preferredLayout === 'news' || clientIntent?.requestedView === 'news') &&
+            collectedResearchSources.length > 0
+          ) {
+            pendingMetaPromise = Promise.all(
+              collectedResearchSources.slice(0, 3).map(async (src) => {
+                const meta = await fetchVerifiedArticleMetadata(src.url);
+                if (meta.imageUrl) verifiedImageSet.add(meta.imageUrl);
+                return { url: src.url, ...meta };
+              })
+            );
+            const fastEnrich = await Promise.race([
+              pendingMetaPromise,
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 550)),
+            ]);
+            if (fastEnrich) {
+              collectedResearchSources = collectedResearchSources.map((src) => {
+                const hit = fastEnrich.find((m) => m.url === src.url);
+                return hit ? { ...src, ...hit } : src;
+              });
+            }
+          }
+
+          const summaryBlock = String((preResearch as any).summary || '').slice(0, 2600);
+          const sourceLines = collectedResearchSources
+            .map(
+              (s, idx) =>
+                `[${idx}] ${s.title} — ${s.url}${s.publisher ? ` (Publisher: ${s.publisher})` : ''}${s.publishedDate ? ` (Date: ${s.publishedDate})` : ''}${s.imageUrl ? ` (VerifiedImage: ${s.imageUrl})` : ''}`
+            )
+            .join('\n');
+          outgoingMessage = `${lastMessage}\n\n[RETRIEVED REAL-WORLD RESEARCH (${researchGroundingMode})]\n${summaryBlock}${sourceLines ? `\n\n[SOURCES]\n${sourceLines}` : ''}`;
+        }
+      } catch (preErr: any) {
+        console.warn('[StreamResearch] Pre-research fallback:', preErr?.message || preErr);
+        researchGroundingNotice = 'Live web search was temporarily unavailable; analytical estimates are labeled accordingly.';
+      }
+      if (researchGroundingMode === 'model-knowledge') {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+
+    emit({ type: 'status', phase: 'composing', message: 'Preparing response' });
+
+    const streamInstruction = `You are FACE AI, a 3D robotic presenter with an Intelligent Visual Explainer & Spatial Research Stage.
+Return ONLY raw valid JSON (no markdown fences, no commentary). Put "response" as the FIRST JSON key.
+If Intent Hint has "recommendedMode": "intelligence" or Explainer Active is true, ALWAYS output "mode": "intelligence" and populate "presentation" (mark ungrounded figures "estimate").
+Never fabricate URLs or example.com links; if [SOURCES] is empty, leave "sources": [] and omit "url"/"imageUrl".
+
+${
+  isExplainerTurn
+    ? `INTELLIGENT EXPLAINER MODE ACTIVE (Depth: "${effectiveDepth}", Action: "${clientIntent?.explainerAction || 'activate'}"):
+- Deliver a genuinely deep, crystal-clear teaching experience — explain WHY things work, not just surface definitions!
+- Set "layoutType": "explainer", "activeView": "${clientIntent?.requestedView || 'explainer'}", "explanationDepth": "${effectiveDepth}".
+- Select ONLY useful "explainerSections" for this topic from: ["context","overview","how_it_works","mechanisms","visual_breakdown","examples","deeper_insights","evidence","conclusion"].
+- Adapt richness & spoken pacing strictly by depth:
+  * "quick": 2-3 crisp cards (Foundation + Key Mechanism/Example). Spoken "response": 2-3 clear sentences.
+  * "standard": 4 focused interactive cards (Foundation concept, Step-by-step Process, Underlying Mechanism/Example, Synthesis insight) + interactive "diagram" (3-4 connected stages with inputs/outputs) OR "chart"/"comparison" when genuinely clarifying. Spoken "response": 4-6 clear teaching sentences synchronized to cards.
+  * "deep": 5-6 rich structured cards spanning Context/Foundation, Step-by-Step Breakdown ("processStages"), Underlying Causal Mechanisms ("mechanismNote"), Quantitative/Comparative Analysis ("chart" or "comparison"), Concrete Real-World Example ("exampleText"), and Deeper Insights/Trade-offs/Limitations ("deeperInsights") + connected "diagram" (4-5 stages with inputs/outputs). Spoken "response": 6-10 clear, conversational yet authoritative teaching sentences aligned sentence-by-sentence with cards!
+- Include "cardCategory": "research" | "data" | "concept" | "comparison" | "summary" | "source" and "connectsToCardIds" so 3D cards link semantically in space.
+- Populate "speechSectionIndex" (0, 1, 2...) matching the spoken sentence progression of "response".
+- On "process" cards, include "processStages" ([{ "id": "s1", "stepNumber": 1, "title": "Step", "detail": "Action", "inputs": "In", "outputs": "Out" }]).
+${attachment ? `- Explaining attached document "${String(attachment.name || 'document')}": set "sourceMode": "document", "documentName": "${String(attachment.name || 'document')}", and base all explanations directly on the attached content.` : ''}`
+    : `Standard Spatial Mode: Keep output focused and scannable: 2-4 crisp cards with distinct "cardCategory" ("research" | "data" | "concept" | "comparison" | "summary" | "source"), optional "connectsToCardIds", max 2-3 news items, max 4-6 chart points or comparison rows, and a concise 2-4 sentence spoken "response".`
+}
+
+Active Presentation: ${JSON.stringify(activePresentationContext || { currentMode: 'companion' })}
+Intent Hint: ${JSON.stringify(clientIntent || {})}
+
+Return valid JSON:
+{
+  "response": "${isExplainerTurn && effectiveDepth === 'deep' ? '6-10 clear, structured teaching sentences synchronized with cards and 3D stages.' : isExplainerTurn ? '4-6 clear pedagogical presenter sentences aligned sentence-by-sentence with visual cards.' : 'Crisp 2-4 sentence spoken presenter reply aligned sentence-by-sentence with the visual cards.'}",
+  "mode": "companion | intelligence",
+  "presentationAction": "open | update | close | focus_card | switch_view | keep",
+  "targetView": "explainer | overview | news | statistics | comparison | timeline | diagram | map | sources",
+  "focusCardId": "optional id",
+  "presentation": {
+    "title": "Concise title",
+    "topic": "Short topic",
+    "summary": "1-2 sentence synthesis",
+    "layoutType": "explainer | news | research | data | comparison",
+    "activeView": "explainer | overview | news | statistics | comparison | timeline | diagram | map | sources",
+    "explanationDepth": "quick | standard | deep",
+    "explainerSections": ["context", "overview", "how_it_works", "mechanisms", "visual_breakdown", "examples", "deeper_insights", "conclusion"],
+    "sourceMode": "research | document | concept",
+    "documentName": "optional filename",
+    "news": [],
+    "cards": [
+      {
+        "id": "card_1",
+        "title": "Title",
+        "subtitle": "Kicker",
+        "summary": "Clear explanation",
+        "kind": "concept | process | insight | statistics | comparison | timeline | evidence | example | conclusion",
+        "cardCategory": "research | data | concept | comparison | summary | source",
+        "explanationKind": "concept | process | data | comparison | timeline | evidence | example | insight",
+        "sectionType": "context | overview | how_it_works | mechanisms | key_points | visual_breakdown | examples | deeper_insights | evidence | conclusion",
+        "keyPoints": ["Point 1", "Point 2"],
+        "mechanismNote": "Why this mechanism works (causal intuition)",
+        "deeperInsights": ["Important nuance, trade-off, or limitation"],
+        "exampleText": "Practical example if helpful",
+        "processStages": [{ "id": "st_1", "stepNumber": 1, "title": "Stage", "detail": "How it works", "inputs": "Input", "outputs": "Output" }],
+        "connectsToCardIds": ["card_2"],
+        "details": ["Detail"],
+        "speechSectionIndex": 0,
+        "verification": "verified | estimate",
+        "spatialSlot": "left | right | top-left | top-right | bottom"
+      }
+    ],
+    "chart": null,
+    "comparison": null,
+    "timeline": null,
+    "diagram": null,
+    "spatialScene": {
+      "communicationMethod": "conversation | info_cards | interactive_diagram | knowledge_graph | 3d_model | data_visualization | simulation | guided_presentation | step_demonstration",
+      "templateId": "electric_vehicle | solar_system_gravity | pendulum_mechanics | wave_interference | harmonic_surface | neural_pipeline | molecular_helix | strategy_equilibrium | timeline_chain | concept_cluster",
+      "domain": "physics | math | business | technology | biology | research | general",
+      "title": "Scene title",
+      "components": [{ "id": "comp_1", "name": "Component", "role": "Role", "description": "Mechanism role", "partKey": "comp_1", "connectsTo": ["comp_2"] }]
+    },
+    "knowledgeGraph": {
+      "title": "Concept Graph",
+      "entities": [{ "id": "e1", "name": "Entity", "description": "Concise definition", "category": "Concept", "relatedIds": ["e2"] }],
+      "relations": [{ "id": "r1", "fromId": "e1", "toId": "e2", "label": "connects to", "mechanism": "How they interact" }]
+    },
+    "sources": []
+  }
+}
+Choose "spatialScene.templateId" from the allowlist matching the subject (use "electric_vehicle" with ev_battery/ev_inverter/ev_motor/ev_drivetrain for electric cars, "solar_system_gravity"/"pendulum_mechanics"/"wave_interference" for physics, "harmonic_surface" for math, "neural_pipeline" for computing/AI, "molecular_helix" for biology/DNA). Only include real grounded entities/relations in "knowledgeGraph".`;
+
+    const streamChain = buildHealthyModelChain(FAST_MODEL_CHAIN);
+    const streamAttempts =
+      streamChain.length > 0
+        ? [streamChain[0], streamChain[0], ...streamChain.slice(1)]
+        : [...FAST_MODEL_CHAIN, FAST_MODEL_CHAIN[0]];
+    if (streamAttempts.length < 3) {
+      streamAttempts.push(streamAttempts[0]);
+    }
+    let rawAccumulated = '';
+    let streamedModel = streamAttempts[0];
+    let lastIntelErr: any = null;
+    const sentenceBuf = { text: '', count: 0 };
+    let emittedTextFromStream = false;
+
+    const needsTools = /\b(remember|save|memory|task|remind|todo|email|calendar|drive|schedule|http:\/\/|https:\/\/)\b/i.test(
+      lastMessage
+    );
+
+    let prevIntelTimedOut = false;
+
+    for (let i = 0; i < streamAttempts.length; i++) {
+      const candidate = streamAttempts[i];
+      if (clientClosed) break;
+      if ((modelCooldownUntil.get(candidate) || 0) > Date.now() && streamAttempts.length > 1 && i > 0) continue;
+
+      const innerAbort = new AbortController();
+      const timeoutMs = isExplainerTurn
+        ? i + 1 < streamAttempts.length
+          ? 11000
+          : 18000
+        : i + 1 < streamAttempts.length
+        ? 7500
+        : 14000;
+      const timeoutId = setTimeout(() => innerAbort.abort(), timeoutMs);
+      const onOuterAbort = () => innerAbort.abort();
+      abortController.signal.addEventListener('abort', onOuterAbort);
+      const attemptParser = new ResponseFieldStreamParser();
+      const allowStreamEmit = !emittedTextFromStream;
+      const useUnary = i > 0 && (prevIntelTimedOut || i === streamAttempts.length - 1);
+
+      try {
+        if (needsTools) {
+          const chat = ai.chats.create({
+            model: candidate,
+            config: {
+              abortSignal: innerAbort.signal,
+              systemInstruction: streamInstruction,
+              tools: [{ functionDeclarations }],
+              ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            },
+            history,
+          });
+          let resp: GenerateContentResponse = await chat.sendMessage({ message: outgoingMessage });
+          let toolLoops = 0;
+          while (resp.functionCalls && resp.functionCalls.length > 0 && toolLoops < 3) {
+            toolLoops++;
+            const fnResps: any[] = [];
+            for (const call of resp.functionCalls) {
+              const name = call.name || '';
+              const args = (call.args || {}) as Record<string, any>;
+              let toolResult: any = { ok: true };
+              if (name === 'getCurrentDateTime') {
+                const now = new Date();
+                toolResult = { iso: now.toISOString(), readable: now.toLocaleString('en-US', { dateStyle: 'full', timeStyle: 'short' }) };
+              } else if (name === 'createTask') {
+                const tasks = getUserTasks(userKey);
+                const t: ServerTask = {
+                  id: `task_${Date.now()}`,
+                  title: String(args.title || 'Task'),
+                  status: 'pending',
+                  createdAt: Date.now(),
+                  updatedAt: Date.now(),
+                };
+                tasks.unshift(t);
+                toolResult = { success: true, task: t };
+              } else if (name === 'listTasks') {
+                toolResult = { tasks: getUserTasks(userKey) };
+              } else if (name === 'researchWeb') {
+                toolResult = await researchWebTool.execute!({ query: String(args.query || '') }, {} as any);
+                if (Array.isArray((toolResult as any)?.sources)) {
+                  collectedResearchSources = (toolResult as any).sources;
+                }
+              }
+              fnResps.push({ functionResponse: { ...(call.id ? { id: call.id } : {}), name, response: { result: toolResult } } });
+            }
+            resp = await chat.sendMessage({ message: fnResps });
+          }
+          rawAccumulated = resp.text || '';
+          streamedModel = candidate;
+        } else if (useUnary) {
+          // Fallback after stream stalls/503s: single unary call avoids stream-backend bottlenecks
+          const unaryResp = await ai.models.generateContent({
+            model: candidate,
+            contents: [...history, { role: 'user', parts: Array.isArray(outgoingMessage) ? outgoingMessage : [{ text: outgoingMessage }] }],
+            config: {
+              abortSignal: innerAbort.signal,
+              systemInstruction: streamInstruction,
+              maxOutputTokens: isExplainerTurn ? 6144 : 2560,
+              ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            },
+          });
+          rawAccumulated = unaryResp.text || '';
+          streamedModel = candidate;
+        } else {
+          const stream = await ai.models.generateContentStream({
+            model: candidate,
+            contents: [...history, { role: 'user', parts: Array.isArray(outgoingMessage) ? outgoingMessage : [{ text: outgoingMessage }] }],
+            config: {
+              abortSignal: innerAbort.signal,
+              systemInstruction: streamInstruction,
+              maxOutputTokens: isExplainerTurn ? 6144 : 2560,
+              ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            },
+          });
+
+          for await (const chunk of stream) {
+            const cText = chunk.text || '';
+            if (cText) {
+              rawAccumulated += cText;
+              const respDelta = attemptParser.feed(cText);
+              if (respDelta && allowStreamEmit) {
+                emittedTextFromStream = true;
+                emit({ type: 'text_delta', delta: respDelta, elapsedMs: Date.now() - startedAt });
+                emitSentencesFrom(respDelta, sentenceBuf);
+              }
+            }
+          }
+          streamedModel = candidate;
+        }
+
+        clearTimeout(timeoutId);
+        abortController.signal.removeEventListener('abort', onOuterAbort);
+        if (rawAccumulated.trim()) {
+          modelCooldownUntil.delete(candidate);
+          break;
+        }
+      } catch (err: any) {
+        if (!lastIntelErr || !isDailyQuotaExhaustedError(err)) {
+          lastIntelErr = err;
+        }
+        clearTimeout(timeoutId);
+        abortController.signal.removeEventListener('abort', onOuterAbort);
+        const msg = String(err?.message || err);
+        const timedOut = msg.includes('timed out') || msg.includes('aborted');
+        prevIntelTimedOut = timedOut;
+        const dailyQuotaHit = isDailyQuotaExhaustedError(err);
+        const quotaHit = isQuotaExhaustedError(err);
+        recordModelFailure(candidate, err, timedOut);
+        console.warn(`[StreamIntel] ${candidate} failed:`, msg.slice(0, 140));
+        rawAccumulated = '';
+        if (dailyQuotaHit && streamAttempts[i + 1] === candidate) {
+          i++;
+        } else if (dailyQuotaHit && candidate !== FALLBACK_CHAT_MODEL && streamAttempts.length < 4) {
+          streamAttempts.push(FALLBACK_CHAT_MODEL);
+        }
+        await new Promise((r) => setTimeout(r, quotaHit ? 900 : 400));
+      }
+    }
+
+    if (!rawAccumulated.trim() && lastIntelErr && !clientClosed) {
+      const errText = String(lastIntelErr?.message || lastIntelErr);
+      const isHighDemand = errText.includes('503') || errText.includes('UNAVAILABLE') || errText.includes('high demand');
+      const msg = isQuotaExhaustedError(lastIntelErr)
+        ? 'Gemini API request quota has been reached for now. Please retry shortly or select a billing-enabled key in Settings > Secrets.'
+        : isHighDemand
+        ? 'The AI model is experiencing temporary high demand right now. Please try again in a moment.'
+        : 'The assistant could not complete that request right now. Please try again.';
+      emit({ type: 'error', error: msg });
+      return res.end();
+    }
+
+    const parsed = parseStructuredResponse(
+      rawAccumulated,
+      "I'm right here with you! Could you clarify what you'd like to explore?"
+    );
+    if (parsed.presentation && parsed.mode !== 'intelligence') {
+      parsed.mode = 'intelligence';
+    }
+
+    if (sentenceBuf.text.trim()) {
+      emit({
+        type: 'sentence_ready',
+        sentence: sentenceBuf.text.trim(),
+        index: sentenceBuf.count++,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } else if (sentenceBuf.count === 0 && parsed.response) {
+      // Fallback if response field arrived via non-streaming tool loop
+      emit({ type: 'text_delta', delta: parsed.response, elapsedMs: Date.now() - startedAt });
+      emit({ type: 'sentence_ready', sentence: parsed.response, index: 0, elapsedMs: Date.now() - startedAt });
+    }
+
+    const sanitizedPresentation =
+      parsed.mode === 'intelligence' && parsed.presentation
+        ? sanitizePresentationPayload(
+            parsed.presentation,
+            collectedResearchSources,
+            researchGroundingMode,
+            researchGroundingNotice,
+            verifiedImageSet.size > 0 ? verifiedImageSet : undefined
+          )
+        : null;
+
+    if (parsed.mode === 'intelligence' && !sanitizedPresentation && parsed.presentationAction === 'open') {
+      parsed.mode = 'companion';
+      parsed.presentationAction = 'keep';
+    }
+
+    if (sanitizedPresentation) {
+      emit({
+        type: 'presentation',
+        presentation: sanitizedPresentation,
+        targetView: parsed.targetView,
+        focusCardId: parsed.focusCardId,
+        elapsedMs: Date.now() - startedAt,
+      });
+    }
+
+    // If article metadata resolves slightly after main presentation emitted, push clean image patch
+    if (pendingMetaPromise && sanitizedPresentation?.news?.length) {
+      const resolvedMeta = await pendingMetaPromise.catch(() => null);
+      if (resolvedMeta && !clientClosed) {
+        const patches: Array<{ url: string; imageUrl?: string; publisher?: string; publishedDate?: string }> = [];
+        for (const m of resolvedMeta) {
+          if (m.imageUrl || m.publisher || m.publishedDate) {
+            patches.push(m);
+          }
+        }
+        if (patches.length > 0) {
+          emit({ type: 'presentation_patch', metadata: patches });
+        }
+      }
+    }
+
+    emit({
+      type: 'done',
+      ...parsed,
+      presentation: sanitizedPresentation,
+      modelUsed: streamedModel,
+      latencyMs: Date.now() - startedAt,
+    });
+    return res.end();
+  } catch (err: any) {
+    console.error('[StreamError]', err);
+    emit({ type: 'error', error: err?.message || 'Unable to process request.' });
+    return res.end();
   }
 });
 
@@ -1227,10 +2524,10 @@ app.post('/api/assistant/transcribe', async (req, res) => {
 
     let transcriptText = '';
 
-    // Try dedicated transcription model first, fall back across active multimodal Gemini models
+    // Try dedicated transcription model first, fall back cleanly with tight 6s timeout
     for (const model of [TRANSCRIBE_MODEL, 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']) {
       const abortController = new AbortController();
-      const timeoutId = setTimeout(() => abortController.abort(), 10000);
+      const timeoutId = setTimeout(() => abortController.abort(), 6000);
       try {
         const resp = await ai.models.generateContent({
           model,

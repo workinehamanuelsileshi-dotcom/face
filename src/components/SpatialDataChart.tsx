@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowUpRight, MessageSquare } from 'lucide-react';
 import {
   ChartSeriesPoint,
@@ -24,7 +24,17 @@ export const SpatialDataChart: React.FC<SpatialDataChartProps> = ({
   onSelectPoint,
   onExplainPoint,
 }) => {
+  const [revealFactor, setRevealFactor] = useState(0);
   const points = chart.data;
+
+  useEffect(() => {
+    setRevealFactor(0);
+    const id = requestAnimationFrame(() => {
+      setRevealFactor(1);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [chart.id, points.length]);
+
   if (!points || points.length === 0) return null;
 
   const maxVal = Math.max(...points.map((p) => p.value), 1);
@@ -44,14 +54,14 @@ export const SpatialDataChart: React.FC<SpatialDataChartProps> = ({
   const plotH = svgHeight - padTop - padBottom;
 
   const isLine = chart.kind === 'line';
-  const gridColor = theme === 'dark' ? '#27272A' : '#EAEAEA';
-  const textColor = theme === 'dark' ? '#A1A1AA' : '#76767C';
-  const baseFill = theme === 'dark' ? '#3F3F46' : '#D4D4D8';
-  const accentFill = theme === 'dark' ? '#7894B2' : '#647F9B';
-  const lineStroke = theme === 'dark' ? '#F4F4F5' : '#111111';
+  const gridColor = theme === 'dark' ? '#1E3354' : '#EAEAEA';
+  const textColor = theme === 'dark' ? '#94A3B8' : '#76767C';
+  const baseFill = theme === 'dark' ? '#1E3A5F' : '#CBD5E1';
+  const accentFill = theme === 'dark' ? '#22D3EE' : '#2563EB';
+  const lineStroke = theme === 'dark' ? '#38BDF8' : '#2563EB';
 
   return (
-    <div className="rounded-2xl bg-white/95 dark:bg-[#161618]/95 border border-[#EAEAEA] dark:border-zinc-800 p-4 sm:p-5">
+    <div className="animate-card-reveal rounded-2xl bg-white/95 dark:bg-[#0A1628]/92 border border-[#EAEAEA] dark:border-[#1E3354] p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
         <div>
           <h3 className="text-sm sm:text-base font-semibold text-[#111111] dark:text-zinc-100">
@@ -166,7 +176,8 @@ export const SpatialDataChart: React.FC<SpatialDataChartProps> = ({
               const slotW = plotW / points.length;
               const barW = Math.min(44, slotW * 0.56);
               const x = padLeft + idx * slotW + (slotW - barW) / 2;
-              const barH = Math.max(4, (pt.value / maxVal) * plotH);
+              const fullBarH = Math.max(4, (pt.value / maxVal) * plotH);
+              const barH = Math.max(2, fullBarH * revealFactor);
               const y = padTop + plotH - barH;
               const isActive = activePoint.id === pt.id;
 
@@ -183,7 +194,7 @@ export const SpatialDataChart: React.FC<SpatialDataChartProps> = ({
                     height={barH}
                     rx={5}
                     fill={isActive ? accentFill : baseFill}
-                    className="transition-colors duration-150"
+                    style={{ transition: 'all 520ms cubic-bezier(0.22, 1, 0.36, 1)' }}
                   />
                   <text
                     x={x + barW / 2}

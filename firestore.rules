@@ -71,6 +71,58 @@ service cloud.firestore {
         && data.userId == request.auth.uid;
     }
 
+    function isValidSpatialSpace(data) {
+      return data is map
+        && data.keys().hasAll([
+          'userId',
+          'title',
+          'topic',
+          'summary',
+          'activeView',
+          'presentation',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'title',
+          'topic',
+          'summary',
+          'activeView',
+          'presentation',
+          'simulationValues',
+          'conversationExcerpt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 160
+        && data.summary is string && data.summary.size() <= 800
+        && data.activeView in [
+          'explainer',
+          'overview',
+          'knowledge_graph',
+          'news',
+          'statistics',
+          'comparison',
+          'timeline',
+          'diagram',
+          'map',
+          'sources'
+        ]
+        && data.presentation is map
+        && data.presentation.keys().size() <= 30
+        && data.presentation.title is string
+        && data.presentation.title.size() <= 200
+        && (!('simulationValues' in data) || (data.simulationValues is map && data.simulationValues.keys().size() <= 16))
+        && (!('conversationExcerpt' in data) || (data.conversationExcerpt is list && data.conversationExcerpt.size() <= 10 && (data.conversationExcerpt.size() == 0 || data.conversationExcerpt[0] is map)))
+        && data.createdAt is number
+        && data.updatedAt is number
+        && data.updatedAt >= data.createdAt;
+    }
+
     function isValidTraits(t) {
       return t is map
         && t.keys().hasAll(['energy', 'humor', 'expressiveness', 'proactiveness', 'conversationStyle', 'responseLength'])
@@ -156,6 +208,14 @@ service cloud.firestore {
         allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(taskId) && isValidAgentTask(incoming());
         allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(taskId) && isValidAgentTask(incoming()) && incoming().userId == existing().userId && !(existing().status in ['completed', 'failed', 'cancelled']) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'result', 'timestamp']);
         allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(taskId);
+      }
+
+      match /spatialSpaces/{spaceId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(spaceId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId) && isValidSpatialSpace(incoming());
+        allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId) && isValidSpatialSpace(incoming()) && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'summary', 'activeView', 'presentation', 'simulationValues', 'conversationExcerpt', 'updatedAt']);
+        allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId);
       }
     }
 
