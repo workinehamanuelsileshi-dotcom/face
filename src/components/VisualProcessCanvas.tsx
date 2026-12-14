@@ -6,7 +6,7 @@ import {
   Pause,
   Play,
 } from 'lucide-react';
-import { DiagramNode, PresentationCard } from '../types';
+import { DiagramNode, ExplanationProcessStage, PresentationCard } from '../types';
 import { VisualTeachingEngine } from '../engines/VisualTeachingEngine';
 import { useDiagramAnimationController } from '../controllers/DiagramAnimationController';
 
@@ -16,6 +16,7 @@ interface VisualProcessCanvasProps {
   cards?: PresentationCard[];
   syncedStepIndex?: number;
   reducedMotion?: boolean;
+  onStageFocus?: (stage: ExplanationProcessStage) => void;
   onExplainStage: (prompt: string, stageTitle?: string) => void;
 }
 
@@ -25,6 +26,7 @@ export const VisualProcessCanvas: React.FC<VisualProcessCanvasProps> = ({
   cards,
   syncedStepIndex,
   reducedMotion = false,
+  onStageFocus,
   onExplainStage,
 }) => {
   const stages = VisualTeachingEngine.resolveProcessStages({ diagram, cards });
@@ -66,7 +68,12 @@ export const VisualProcessCanvas: React.FC<VisualProcessCanvasProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={diagCtrl.stepPrev}
+              onClick={() => {
+                diagCtrl.stepPrev();
+                const prevIdx =
+                  (diagCtrl.activeStepIndex - 1 + stages.length) % stages.length;
+                if (stages[prevIdx]) onStageFocus?.(stages[prevIdx]);
+              }}
               aria-label="Previous process stage"
               className="h-7 w-7 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] flex items-center justify-center text-[#4A4A4F] dark:text-slate-200 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors"
             >
@@ -92,7 +99,11 @@ export const VisualProcessCanvas: React.FC<VisualProcessCanvasProps> = ({
             </button>
             <button
               type="button"
-              onClick={diagCtrl.stepNext}
+              onClick={() => {
+                diagCtrl.stepNext();
+                const nextIdx = (diagCtrl.activeStepIndex + 1) % stages.length;
+                if (stages[nextIdx]) onStageFocus?.(stages[nextIdx]);
+              }}
               aria-label="Next process stage"
               className="h-7 w-7 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] flex items-center justify-center text-[#4A4A4F] dark:text-slate-200 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors"
             >
@@ -113,7 +124,10 @@ export const VisualProcessCanvas: React.FC<VisualProcessCanvasProps> = ({
               <button
                 key={stage.id}
                 type="button"
-                onClick={() => diagCtrl.stepTo(idx)}
+                onClick={() => {
+                  diagCtrl.stepTo(idx);
+                  onStageFocus?.(stage);
+                }}
                 className={`text-left p-3 rounded-xl border transition-all duration-200 ${
                   isActive
                     ? 'border-[#2563EB] dark:border-[#22D3EE] bg-[#EFF6FF] dark:bg-[#0F213B] shadow-[0_10px_24px_-14px_rgba(37,99,235,0.45)]'

@@ -339,11 +339,95 @@ export class SceneDataValidator {
     };
   }
 
+  static linkEntitiesToSpatialObjects(
+    graph: SpatialKnowledgeGraphData,
+    components: SpatialComponentSpec[],
+    cardIds: string[] = []
+  ): SpatialKnowledgeGraphData {
+    if (!graph.entities.length) return graph;
+    const compIds = new Set(components.map((c) => c.id));
+    const cardIdSet = new Set(cardIds);
+    const normalize = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .trim();
+
+    const linkedEntities = graph.entities.map((entity) => {
+      if (
+        entity.associatedObjectId &&
+        (compIds.has(entity.associatedObjectId) || cardIdSet.has(entity.associatedObjectId))
+      ) {
+        return entity;
+      }
+
+      // 1. Exact ID or partKey match
+      const byExact = components.find(
+        (c) =>
+          c.id === entity.id ||
+          c.partKey === entity.id ||
+          c.id === entity.associatedObjectId ||
+          c.partKey === entity.associatedObjectId
+      );
+      if (byExact) {
+        return { ...entity, associatedObjectId: byExact.id };
+      }
+
+      // 2. Normalized name / token overlap match against components
+      const eNorm = normalize(entity.name);
+      const eTokens = eNorm.split(/\s+/).filter((t) => t.length >= 3);
+      let bestComp: SpatialComponentSpec | null = null;
+      let bestScore = 0;
+
+      for (const comp of components) {
+        const cNorm = normalize(`${comp.name} ${comp.role}`);
+        if (!cNorm || !eNorm) continue;
+        if (cNorm.includes(eNorm) || eNorm.includes(normalize(comp.name))) {
+          bestComp = comp;
+          bestScore = 10;
+          break;
+        }
+        let overlap = 0;
+        for (const tok of eTokens) {
+          if (cNorm.includes(tok)) overlap += 1;
+        }
+        if (overlap > bestScore) {
+          bestScore = overlap;
+          bestComp = comp;
+        }
+      }
+
+      if (bestComp && bestScore >= 1) {
+        return { ...entity, associatedObjectId: bestComp.id };
+      }
+
+      if (cardIdSet.has(entity.id)) {
+        return { ...entity, associatedObjectId: entity.id };
+      }
+
+      return entity;
+    });
+
+    return {
+      ...graph,
+      entities: linkedEntities,
+    };
+  }
+
   static validatePresentationExtensions(
     payload: PresentationPayload
   ): PresentationPayload {
     const spatialScene = this.validateSpatialScene(payload.spatialScene);
-    const knowledgeGraph = this.validateKnowledgeGraph(payload.knowledgeGraph);
+    const rawGraph = this.validateKnowledgeGraph(payload.knowledgeGraph);
+    const knowledgeGraph =
+      rawGraph && spatialScene
+        ? this.linkEntitiesToSpatialObjects(
+            rawGraph,
+            spatialScene.components,
+            (payload.cards || []).map((c) => c.id)
+          )
+        : rawGraph;
+
     return {
       ...payload,
       ...(spatialScene

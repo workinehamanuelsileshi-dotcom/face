@@ -49,6 +49,8 @@ export class ThreeDObjectInteractionController {
   private camDir = new THREE.Vector3();
 
   private lastHoverProbeAt = 0;
+  private lastHoverCursor: 'pointer' | 'grab' | 'default' = 'default';
+  private raycastPool: THREE.Object3D[] = [];
   private pinchStartDist: number | null = null;
   private activePointers = new Map<number, { x: number; y: number }>();
 
@@ -64,13 +66,15 @@ export class ThreeDObjectInteractionController {
     targets: InteractiveSceneTargets
   ): THREE.Intersection | null {
     this.raycaster.setFromCamera(this.pointerVec, camera);
-    const pool = [
+    const pool = this.raycastPool;
+    pool.length = 0;
+    pool.push(
       ...targets.explainerColliders,
       ...targets.graphColliders,
       ...targets.chartColliders,
       ...targets.diagramColliders,
-      ...targets.panelColliders,
-    ];
+      ...targets.panelColliders
+    );
     if (pool.length === 0) return null;
     const hits = this.raycaster.intersectObjects(pool, false);
     return hits.length > 0 ? hits[0] : null;
@@ -180,7 +184,7 @@ export class ThreeDObjectInteractionController {
     // Throttled hover raycast (~30fps max) for responsive cursor & tooltip highlight
     const now = performance.now();
     if (now - this.lastHoverProbeAt < 32) {
-      return 'default';
+      return this.lastHoverCursor;
     }
     this.lastHoverProbeAt = now;
 
@@ -189,12 +193,14 @@ export class ThreeDObjectInteractionController {
     if (hit) {
       const sel = (hit.object.userData.spatialSelection || null) as SpatialSelectionInfo | null;
       hooks.onHoverChange(sel);
-      return hit.object.userData.draggablePanel ? 'grab' : 'pointer';
+      this.lastHoverCursor = hit.object.userData.draggablePanel ? 'grab' : 'pointer';
+      return this.lastHoverCursor;
     }
 
     hooks.onHoverChange(null);
     const robotHits = this.raycaster.intersectObject(rig.root, true);
-    return robotHits.length > 0 ? 'pointer' : 'default';
+    this.lastHoverCursor = robotHits.length > 0 ? 'pointer' : 'default';
+    return this.lastHoverCursor;
   }
 
   handlePointerUp(
@@ -251,5 +257,6 @@ export class ThreeDObjectInteractionController {
     this.activePointerId = null;
     this.dragMode = 'none';
     this.pinchStartDist = null;
+    this.lastHoverCursor = 'default';
   }
 }

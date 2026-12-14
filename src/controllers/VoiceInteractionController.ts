@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AIVoiceName, CommunicationState, InteractionEventType } from '../types';
+import {
+  AIVoiceName,
+  CommunicationState,
+  CompanionDeliveryTone,
+  CompanionEmotion,
+  ExpressionBlend,
+  InteractionEventType,
+} from '../types';
+
+export interface SpeechCueOptions {
+  emotion?: CompanionEmotion;
+  tone?: CompanionDeliveryTone;
+  pauseBeforeMs?: number;
+  blend?: ExpressionBlend;
+}
 
 interface VoiceSettingsSnapshot {
   voiceSpeed: number;
@@ -24,6 +38,7 @@ interface UseVoiceInteractionOptions {
 interface QueuedSentenceItem {
   text: string;
   index: number;
+  cue?: SpeechCueOptions;
   audioPromise: Promise<string | null>;
 }
 
@@ -132,7 +147,7 @@ export function useVoiceInteractionController({
   const streamEndedRef = useRef(true);
   const streamOnEndedRef = useRef<(() => void) | undefined>(undefined);
   const streamOnSentenceStartRef = useRef<
-    ((index: number, sentence: string) => void) | undefined
+    ((index: number, sentence: string, cue?: SpeechCueOptions) => void) | undefined
   >(undefined);
   const ttsAbortControllersRef = useRef<Set<AbortController>>(new Set());
 
@@ -210,7 +225,7 @@ export function useVoiceInteractionController({
   );
 
   const fetchTtsWav = useCallback(
-    async (text: string, genId: number): Promise<string | null> => {
+    async (text: string, genId: number, cue?: SpeechCueOptions): Promise<string | null> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 5200);
       ttsAbortControllersRef.current.add(controller);
@@ -223,7 +238,8 @@ export function useVoiceInteractionController({
           body: JSON.stringify({
             text,
             voiceName: settingsRef.current.aiVoiceName || 'Kore',
-            emotion: 'idle',
+            emotion: cue?.emotion || 'happy',
+            tone: cue?.tone || 'warm',
           }),
         });
         if (genId !== speechGenIdRef.current || !ttsRes.ok) return null;
@@ -386,7 +402,14 @@ export function useVoiceInteractionController({
 
           const wav = await next.audioPromise;
           if (genId !== speechGenIdRef.current) break;
-          streamOnSentenceStartRef.current?.(next.index, next.text);
+
+          if (next.cue?.pauseBeforeMs && next.cue.pauseBeforeMs > 0) {
+            const beatMs = Math.min(320, Math.max(0, next.cue.pauseBeforeMs));
+            await new Promise((r) => setTimeout(r, beatMs));
+            if (genId !== speechGenIdRef.current) break;
+          }
+
+          streamOnSentenceStartRef.current?.(next.index, next.text, next.cue);
           await playSingleSegment(next.text, wav, genId);
         }
       } finally {
@@ -413,7 +436,7 @@ export function useVoiceInteractionController({
   const beginSpeechStream = useCallback(
     (
       onAllEnded?: () => void,
-      onSentenceStart?: (index: number, sentence: string) => void
+      onSentenceStart?: (index: number, sentence: string, cue?: SpeechCueOptions) => void
     ) => {
       stopSpeaking(false);
       const genId = ++speechGenIdRef.current;
@@ -428,14 +451,14 @@ export function useVoiceInteractionController({
   );
 
   const enqueueSpeechSentence = useCallback(
-    (sentence: string, genId: number) => {
+    (sentence: string, genId: number, cue?: SpeechCueOptions) => {
       const clean = sentence.trim();
       if (!clean || !settingsRef.current.voiceOutputEnabled) return;
       if (genId !== speechGenIdRef.current) return;
 
       const idx = queueSentenceCounterRef.current++;
-      const audioPromise = fetchTtsWav(clean, genId);
-      sentenceQueueRef.current.push({ text: clean, index: idx, audioPromise });
+      const audioPromise = fetchTtsWav(clean, genId, cue);
+      sentenceQueueRef.current.push({ text: clean, index: idx, cue, audioPromise });
       void drainSentenceQueue(genId);
     },
     [drainSentenceQueue, fetchTtsWav]
@@ -458,9 +481,14 @@ export function useVoiceInteractionController({
   const speakText = useCallback(
     async (
       text: string,
-      options?: { preloadedAudioBase64?: string | null; onEnded?: () => void }
+      options?: {
+        preloadedAudioBase64?: string | null;
+        onEnded?: () => void;
+        emotion?: CompanionEmotion;
+        tone?: CompanionDeliveryTone;
+      }
     ) => {
-      const { preloadedAudioBase64, onEnded } = options || {};
+      const { preloadedAudioBase64, onEnded, emotion, tone } = options || {};
       lastStateRef.current = 'idle';
       stopSpeaking(false);
 
@@ -478,13 +506,15 @@ export function useVoiceInteractionController({
         sentenceQueueRef.current.push({
           text,
           index: 0,
+          cue: { emotion, tone },
           audioPromise: Promise.resolve(preloadedAudioBase64),
         });
       } else {
         sentenceQueueRef.current.push({
           text,
           index: 0,
-          audioPromise: fetchTtsWav(text, genId),
+          cue: { emotion, tone },
+          audioPromise: fetchTtsWav(text, genId, { emotion, tone }),
         });
       }
       await drainSentenceQueue(genId);

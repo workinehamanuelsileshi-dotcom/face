@@ -23,6 +23,7 @@ interface SpatialKnowledgeGraphViewProps {
   selectedEntityId: string | null;
   onSelectEntity: (entityId: string) => void;
   onFocusIn3D: (entity: SpatialKnowledgeEntity) => void;
+  onInspect3DComponent?: (componentId: string) => void;
   onIsolateIn3D: (entityId: string | null) => void;
   onFocusRelationshipIn3D: (fromId: string, toId: string) => void;
   onAskPrompt: (prompt: string) => void;
@@ -34,6 +35,7 @@ export const SpatialKnowledgeGraphView: React.FC<SpatialKnowledgeGraphViewProps>
   selectedEntityId,
   onSelectEntity,
   onFocusIn3D,
+  onInspect3DComponent,
   onIsolateIn3D,
   onFocusRelationshipIn3D,
   onAskPrompt,
@@ -267,7 +269,9 @@ export const SpatialKnowledgeGraphView: React.FC<SpatialKnowledgeGraphViewProps>
             <span className="font-semibold text-[#2563EB] dark:text-[#22D3EE]">
               {activeEntity.category}
             </span>
-            <span>Concept Node</span>
+            <span>
+              {activeEntity.associatedObjectId ? 'Linked 3D component' : 'Concept Node'}
+            </span>
           </div>
 
           <h4 className="text-sm font-semibold text-[#111111] dark:text-slate-100">
@@ -325,6 +329,16 @@ export const SpatialKnowledgeGraphView: React.FC<SpatialKnowledgeGraphViewProps>
               <Focus className="w-3 h-3" />
               <span>Focus in 3D</span>
             </button>
+
+            {activeEntity.associatedObjectId && onInspect3DComponent && (
+              <button
+                type="button"
+                onClick={() => onInspect3DComponent(activeEntity.associatedObjectId!)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#2563EB]/30 dark:border-[#22D3EE]/35 text-[11px] font-medium text-[#2563EB] dark:text-[#22D3EE] hover:bg-[#EFF6FF] dark:hover:bg-[#173055] transition-colors whitespace-nowrap"
+              >
+                <span>Inspect 3D part</span>
+              </button>
+            )}
 
             <button
               type="button"

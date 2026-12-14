@@ -8,8 +8,10 @@ import {
 export interface SpatialVoiceResolution {
   handledLocally: boolean;
   needsClarification?: boolean;
+  clarificationAction?: 'isolate' | 'hide' | 'focus';
   clarificationOptions?: string[];
   sceneCommand?: Omit<SpatialSceneCommand, 'nonce'>;
+  simulationUpdate?: { paramId: string; value: number };
   spokenAck?: string;
   rewrittenPrompt?: string;
   selectCardId?: string;
@@ -60,7 +62,7 @@ function collectSceneCandidates(
 
   presentation.spatialScene?.components?.forEach((comp) => {
     pushCandidate({
-      id: comp.partKey || comp.id,
+      id: comp.id || comp.partKey,
       label: comp.name,
       searchTokens: [comp.name, comp.role, comp.category || '', comp.partKey]
         .filter(Boolean)
@@ -126,6 +128,17 @@ function collectSceneCandidates(
   return candidates;
 }
 
+function deduplicateByLabel(items: SceneCandidate[]): SceneCandidate[] {
+  const uniqueByLabel = new Map<string, SceneCandidate>();
+  for (const item of items) {
+    const key = item.label.toLowerCase();
+    if (!uniqueByLabel.has(key)) {
+      uniqueByLabel.set(key, item);
+    }
+  }
+  return Array.from(uniqueByLabel.values());
+}
+
 function findMatchingCandidates(
   rawQuery: string,
   presentation: PresentationPayload | null
@@ -139,11 +152,11 @@ function findMatchingCandidates(
 
   const all = collectSceneCandidates(presentation);
 
-  // Exact match first
+  // Exact match first (deduplicated by label, preferring 3D component over duplicate graph/card labels)
   const exact = all.filter((c) =>
     c.searchTokens.some((tok) => tok === cleaned || c.label.toLowerCase() === cleaned)
   );
-  if (exact.length > 0) return exact;
+  if (exact.length > 0) return deduplicateByLabel(exact);
 
   // Substring or multi-token overlap
   const queryWords = cleaned.split(/\s+/).filter((w) => w.length >= 3);
@@ -171,15 +184,93 @@ function findMatchingCandidates(
   const topScore = scored[0].score;
   const top = scored.filter((s) => s.score === topScore).map((s) => s.candidate);
 
-  // Deduplicate entries that share virtually identical labels
-  const uniqueByLabel = new Map<string, SceneCandidate>();
-  for (const item of top) {
-    const key = item.label.toLowerCase();
-    if (!uniqueByLabel.has(key)) {
-      uniqueByLabel.set(key, item);
+  return deduplicateByLabel(top);
+}
+
+function resolveSimulationAdjustment(
+  text: string,
+  presentation: PresentationPayload,
+  currentValues?: Record<string, number>
+): SpatialVoiceResolution | null {
+  const simParams = presentation.spatialScene?.simulationParameters;
+  if (!simParams || simParams.length === 0) return null;
+
+  const setMatch = text.match(
+    /\b(?:set|change|adjust|move)\s+(?:the\s+)?(.+?)\s+(?:to|at)\s+(-?\d+(?:\.\d+)?)\b/i
+  );
+  const incMatch = text.match(
+    /\b(?:increase|raise|turn\s+up|boost|higher|more)\s+(?:the\s+)?(.+?)(?:[.?!]|$)/i
+  );
+  const decMatch = text.match(
+    /\b(?:decrease|lower|reduce|turn\s+down|slow\s+down|less)\s+(?:the\s+)?(.+?)(?:[.?!]|$)/i
+  );
+
+  const rawParamQuery = (setMatch?.[1] || incMatch?.[1] || decMatch?.[1] || '')
+    .toLowerCase()
+    .replace(/\b(parameter|slider|value|setting|control)\b/g, '')
+    .trim();
+  if (!setMatch && !incMatch && !decMatch) return null;
+
+  const queryWords = rawParamQuery.split(/\s+/).filter((w) => w.length >= 2);
+  let matched = simParams.find((p) => {
+    const labelLower = p.label.toLowerCase();
+    const idLower = p.id.toLowerCase().replace(/_/g, ' ');
+    if (
+      rawParamQuery &&
+      (labelLower.includes(rawParamQuery) ||
+        rawParamQuery.includes(labelLower) ||
+        idLower.includes(rawParamQuery))
+    ) {
+      return true;
     }
+    return queryWords.some((w) => labelLower.includes(w) || idLower.includes(w));
+  });
+
+  if (
+    !matched &&
+    simParams.length === 1 &&
+    /\b(parameter|slider|simulation|speed|rate|value)\b/i.test(text)
+  ) {
+    matched = simParams[0];
   }
-  return Array.from(uniqueByLabel.values());
+  if (!matched) return null;
+
+  const cur =
+    currentValues && typeof currentValues[matched.id] === 'number'
+      ? currentValues[matched.id]
+      : matched.value;
+  const span = matched.max - matched.min;
+  const delta = Math.max(matched.step, Number((span * 0.2).toFixed(3)));
+  let nextVal = cur;
+
+  if (setMatch) {
+    nextVal = Number(setMatch[2]);
+  } else if (incMatch) {
+    nextVal = cur + delta;
+  } else if (decMatch) {
+    nextVal = cur - delta;
+  }
+
+  if (!Number.isFinite(nextVal)) return null;
+  nextVal = Math.min(matched.max, Math.max(matched.min, nextVal));
+  if (matched.step > 0) {
+    nextVal =
+      Math.round((nextVal - matched.min) / matched.step) * matched.step +
+      matched.min;
+    nextVal = Number(Math.min(matched.max, Math.max(matched.min, nextVal)).toFixed(3));
+  }
+
+  const unitSuffix = matched.unit ? ` ${matched.unit}` : '';
+  return {
+    handledLocally: true,
+    simulationUpdate: { paramId: matched.id, value: nextVal },
+    sceneCommand: {
+      type: 'set_simulation_param',
+      simulationParamId: matched.id,
+      simulationParamValue: nextVal,
+    },
+    spokenAck: `Set ${matched.label} to ${nextVal}${unitSuffix}.`,
+  };
 }
 
 /**
@@ -191,8 +282,9 @@ export class SpatialVoiceCommandController {
     input: string;
     activePresentation: PresentationPayload | null;
     selectedObject: SpatialSelectionInfo | null;
+    simulationValues?: Record<string, number>;
   }): SpatialVoiceResolution | null {
-    const { input, activePresentation, selectedObject } = params;
+    const { input, activePresentation, selectedObject, simulationValues } = params;
     const text = input.trim();
     if (!text) return null;
 
@@ -302,6 +394,16 @@ export class SpatialVoiceCommandController {
 
     if (!activePresentation) return null;
 
+    // 7b. Verbal simulation parameter adjustment ("Increase torque", "Set gravity to 12")
+    const simCmd = resolveSimulationAdjustment(
+      text,
+      activePresentation,
+      simulationValues
+    );
+    if (simCmd) {
+      return simCmd;
+    }
+
     // 8. Isolate component or panel ("Isolate the inverter", "Show only this part")
     const isolateMatch = text.match(
       /\b(?:isolate|show\s+only|focus\s+exclusively\s+on)\s+(.+?)(?:[.?!]|$)/i
@@ -326,6 +428,7 @@ export class SpatialVoiceCommandController {
         return {
           handledLocally: true,
           needsClarification: true,
+          clarificationAction: 'isolate',
           clarificationOptions: names,
           spokenAck: `Multiple elements match "${rawTarget}": ${names.join(
             ' or '
@@ -368,6 +471,7 @@ export class SpatialVoiceCommandController {
         return {
           handledLocally: true,
           needsClarification: true,
+          clarificationAction: 'hide',
           clarificationOptions: names,
           spokenAck: `Which one should I hide: ${names.join(' or ')}?`,
         };
@@ -511,6 +615,7 @@ export class SpatialVoiceCommandController {
         return {
           handledLocally: true,
           needsClarification: true,
+          clarificationAction: 'focus',
           clarificationOptions: names,
           spokenAck: `Which one would you like to focus on: ${names.join(' or ')}?`,
         };

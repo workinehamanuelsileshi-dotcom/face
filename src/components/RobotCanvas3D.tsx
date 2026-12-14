@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   CommunicationState,
   ExplainerSubjectDomain,
+  ExpressionBlend,
   PresentationLayoutType,
   PresentationMode,
   PresentationPayload,
@@ -24,6 +25,7 @@ interface RobotCanvas3DProps {
   mode: PresentationMode;
   theme: Theme;
   faceState: CommunicationState;
+  expressionBlend?: ExpressionBlend;
   researchPhase: ResearchPhase;
   speechAmplitude: number;
   isSpeaking: boolean;
@@ -67,6 +69,7 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
   mode,
   theme,
   faceState,
+  expressionBlend,
   researchPhase,
   speechAmplitude,
   isSpeaking,
@@ -106,6 +109,7 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
     mode,
     theme,
     faceState,
+    expressionBlend,
     researchPhase,
     speechAmplitude,
     isSpeaking,
@@ -132,6 +136,7 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
     mode,
     theme,
     faceState,
+    expressionBlend,
     researchPhase,
     speechAmplitude,
     isSpeaking,

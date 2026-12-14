@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import {
   CommunicationState,
   ExplainerSubjectDomain,
+  ExpressionBlend,
   PresentationLayoutType,
   PresentationMode,
   PresentationPayload,
@@ -32,6 +33,7 @@ export interface SpatialSceneLiveState {
   mode: PresentationMode;
   theme: Theme;
   faceState: CommunicationState;
+  expressionBlend?: ExpressionBlend;
   researchPhase: ResearchPhase;
   speechAmplitude: number;
   isSpeaking: boolean;
@@ -216,6 +218,8 @@ export class SpatialSceneManager {
   private explodedModel = false;
   private isolatedObjectId: string | null = null;
   private hiddenObjectIds = new Set<string>();
+  private selectionGlanceNonce = 0;
+  private lastSelectedGlanceId: string | null = null;
 
   constructor(
     container: HTMLElement,
@@ -401,6 +405,23 @@ export class SpatialSceneManager {
     }
   }
 
+  private findSelectableObject(targetId: string): SpatialSelectionInfo | undefined {
+    const list = this.spatialUi.getSelectableObjectsList();
+    return (
+      list.find((s) => s.id === targetId) ||
+      list.find((s) => s.associatedComponentId === targetId)
+    );
+  }
+
+  private triggerSelectionGlance(id: string | null): void {
+    if (id && id !== this.lastSelectedGlanceId) {
+      this.lastSelectedGlanceId = id;
+      this.selectionGlanceNonce += 1;
+    } else if (!id) {
+      this.lastSelectedGlanceId = null;
+    }
+  }
+
   private processIncomingCommand(cmd: SpatialSceneCommand | null): void {
     if (!cmd || cmd.nonce === this.lastCommandNonce) return;
     this.lastCommandNonce = cmd.nonce;
@@ -409,11 +430,10 @@ export class SpatialSceneManager {
       this.cameraCtrl.adjustZoom(0.5);
       if (cmd.targetId) {
         this.activeFocusPresetOverride = 'detailed_inspection';
-        const match = this.spatialUi
-          .getSelectableObjectsList()
-          .find((s) => s.id === cmd.targetId);
+        const match = this.findSelectableObject(cmd.targetId);
         if (match) {
           this.selectionMgr.select(match);
+          this.triggerSelectionGlance(match.id);
           this.getCallbacks().onSelect3DObject(match);
         }
       }
@@ -434,23 +454,26 @@ export class SpatialSceneManager {
     } else if (cmd.type === 'isolate_object') {
       const target = cmd.targetId || this.selectionMgr.getSelected()?.id || null;
       if (target) {
-        this.isolatedObjectId = target;
-        this.hiddenObjectIds.delete(target);
+        const match = this.findSelectableObject(target);
+        const resolvedId = match?.id || target;
+        this.isolatedObjectId = resolvedId;
+        this.hiddenObjectIds.delete(resolvedId);
         this.activeFocusPresetOverride = 'detailed_inspection';
-        const match = this.spatialUi
-          .getSelectableObjectsList()
-          .find((s) => s.id === target);
         if (match) {
           this.selectionMgr.select(match);
+          this.triggerSelectionGlance(match.id);
           this.getCallbacks().onSelect3DObject(match);
         }
       }
     } else if (cmd.type === 'hide_object') {
       const target = cmd.targetId || this.selectionMgr.getSelected()?.id || null;
       if (target) {
-        this.hiddenObjectIds.add(target);
-        if (this.selectionMgr.getSelected()?.id === target) {
+        const match = this.findSelectableObject(target);
+        const resolvedId = match?.id || target;
+        this.hiddenObjectIds.add(resolvedId);
+        if (this.selectionMgr.getSelected()?.id === resolvedId) {
           this.selectionMgr.select(null);
+          this.triggerSelectionGlance(null);
           this.getCallbacks().onSelect3DObject(null);
         }
       }
@@ -469,32 +492,53 @@ export class SpatialSceneManager {
     } else if (cmd.type === 'focus_object') {
       this.activeFocusPresetOverride = 'focus_object';
       if (cmd.targetId) {
-        this.hiddenObjectIds.delete(cmd.targetId);
-        const match = this.spatialUi
-          .getSelectableObjectsList()
-          .find((s) => s.id === cmd.targetId);
+        const match = this.findSelectableObject(cmd.targetId);
+        const resolvedId = match?.id || cmd.targetId;
+        this.hiddenObjectIds.delete(resolvedId);
         if (match) {
           this.selectionMgr.select(match);
+          this.triggerSelectionGlance(match.id);
           this.getCallbacks().onSelect3DObject(match);
         }
       }
     } else if (cmd.type === 'compare_objects' || cmd.type === 'focus_relationship') {
       const list = this.spatialUi.getSelectableObjectsList();
       const first =
-        (cmd.targetId && list.find((s) => s.id === cmd.targetId)) ||
+        (cmd.targetId && this.findSelectableObject(cmd.targetId)) ||
         list[0] ||
         null;
       const second =
-        (cmd.secondaryTargetId && list.find((s) => s.id === cmd.secondaryTargetId)) ||
+        (cmd.secondaryTargetId && this.findSelectableObject(cmd.secondaryTargetId)) ||
         list.find((s) => s.id !== first?.id) ||
         null;
       this.selectionMgr.setComparePair(first, second);
       this.activeFocusPresetOverride = null;
       if (first) {
+        this.triggerSelectionGlance(first.id);
         this.getCallbacks().onSelect3DObject({
           ...first,
           compareTargetId: second?.id || null,
         });
+      }
+    } else if (cmd.type === 'restore_scene_state' && cmd.sceneState) {
+      const saved = cmd.sceneState;
+      this.explodedModel = Boolean(saved.exploded);
+      this.isolatedObjectId = saved.isolatedObjectId || null;
+      this.hiddenObjectIds = new Set(saved.hiddenObjectIds || []);
+      this.activeFocusPresetOverride =
+        saved.cameraPreset === 'focus_object' ||
+        saved.cameraPreset === 'detailed_inspection'
+          ? saved.cameraPreset
+          : null;
+      this.cameraCtrl.resetUserOffsets();
+      this.selectionMgr.setComparePair(null, null);
+      if (saved.selected3DObjectId) {
+        const match = this.findSelectableObject(saved.selected3DObjectId);
+        if (match) {
+          this.selectionMgr.select(match);
+          this.triggerSelectionGlance(match.id);
+          this.getCallbacks().onSelect3DObject(match);
+        }
       }
     } else if (cmd.type === 'reset_view') {
       this.hiddenObjectIds.clear();
@@ -524,6 +568,7 @@ export class SpatialSceneManager {
       },
       onSelectObject: (selected: SpatialSelectionInfo | null) => {
         this.selectionMgr.select(selected);
+        this.triggerSelectionGlance(selected?.id || null);
         if (selected) {
           this.activeFocusPresetOverride =
             selected.kind === 'explainer_part' || selected.kind === 'graph_node'
@@ -773,6 +818,7 @@ export class SpatialSceneManager {
       mode: state.mode,
       researchPhase: state.researchPhase,
       faceState: state.faceState,
+      expressionBlend: state.expressionBlend,
       isSpeaking: state.isSpeaking,
       presenterPosture: state.presenterPosture,
       focus,
@@ -785,12 +831,20 @@ export class SpatialSceneManager {
     });
 
     // 5. Camera-locked eye contact + natural object inspection glance
+    const selectionGlanceSide: 'left' | 'right' | 'center' =
+      this.targetWorldProbe.x < -0.1
+        ? 'left'
+        : this.targetWorldProbe.x > 0.1
+        ? 'right'
+        : 'center';
+
     const gaze = this.gazeCtrl.update(this.rig, {
       dt,
       elapsed: this.elapsed,
       mode: state.mode,
       researchPhase: state.researchPhase,
       faceState: state.faceState,
+      expressionBlend: state.expressionBlend,
       isSpeaking: state.isSpeaking,
       acknowledgmentNonce: state.acknowledgmentNonce,
       pointerNorm: this.pointerNorm,
@@ -798,6 +852,8 @@ export class SpatialSceneManager {
       lastPointerMoveAt: this.lastPointerMoveAt,
       contentGlanceSide: cue.glanceSide,
       contentGlanceNonce: cue.cueNonce,
+      selectionGlanceNonce: this.selectionGlanceNonce,
+      selectionGlanceSide,
       researchGlanceSide: animResult.researchGlanceSide,
       emphasisHold: gestureEnvelope.emphasisHold,
       reducedMotion: state.reducedMotion,
@@ -808,6 +864,7 @@ export class SpatialSceneManager {
       dt,
       elapsed: this.elapsed,
       faceState: state.faceState,
+      expressionBlend: state.expressionBlend,
       behaviorContext: gestureEnvelope.behaviorContext,
       speechAmplitude: state.speechAmplitude,
       isSpeaking: state.isSpeaking,

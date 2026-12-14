@@ -312,7 +312,14 @@ export class SpatialIntelligenceEngine {
     components: SpatialComponentSpec[]
   ): SpatialKnowledgeGraphData | null {
     if (payload.knowledgeGraph && payload.knowledgeGraph.entities.length > 0) {
-      return SceneDataValidator.validateKnowledgeGraph(payload.knowledgeGraph);
+      const validated = SceneDataValidator.validateKnowledgeGraph(payload.knowledgeGraph);
+      return validated
+        ? SceneDataValidator.linkEntitiesToSpatialObjects(
+            validated,
+            components,
+            (payload.cards || []).map((c) => c.id)
+          )
+        : null;
     }
 
     const entities: SpatialKnowledgeEntity[] = [];

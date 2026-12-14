@@ -23,6 +23,11 @@ export function useConversationContextManager() {
     return next;
   }, []);
 
+  const replaceMessages = useCallback((nextMessages: Message[]): void => {
+    messagesRef.current = nextMessages;
+    setMessages(nextMessages);
+  }, []);
+
   const buildPresentationContext = useCallback(
     (params: {
       mode: PresentationMode;
@@ -76,6 +81,7 @@ export function useConversationContextManager() {
     messagesRef,
     sessionIdRef,
     appendMessage,
+    replaceMessages,
     buildPresentationContext,
   };
 }

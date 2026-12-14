@@ -22,6 +22,7 @@ import {
   Message,
   PresentationPayload,
   PresentationViewType,
+  SavedSpatialSceneState,
   SavedSpatialSpace,
 } from '../types';
 
@@ -130,6 +131,46 @@ function sanitizeConversationExcerpt(
   }));
 }
 
+function sanitizeSceneState(
+  raw?: SavedSpatialSceneState
+): SavedSpatialSceneState | undefined {
+  if (!raw) return undefined;
+  const hidden = Array.isArray(raw.hiddenObjectIds)
+    ? raw.hiddenObjectIds
+        .map((id) => String(id || '').slice(0, 120))
+        .filter(Boolean)
+        .slice(0, 16)
+    : [];
+
+  const clean = stripUndefined<SavedSpatialSceneState>({
+    ...(raw.selectedCardId
+      ? { selectedCardId: String(raw.selectedCardId).slice(0, 120) }
+      : {}),
+    ...(raw.selected3DObjectId
+      ? { selected3DObjectId: String(raw.selected3DObjectId).slice(0, 120) }
+      : {}),
+    ...(raw.selected3DObjectKind ? { selected3DObjectKind: raw.selected3DObjectKind } : {}),
+    ...(raw.selected3DObjectLabel
+      ? { selected3DObjectLabel: String(raw.selected3DObjectLabel).slice(0, 140) }
+      : {}),
+    ...(raw.selectedGraphEntityId
+      ? { selectedGraphEntityId: String(raw.selectedGraphEntityId).slice(0, 120) }
+      : {}),
+    ...(typeof raw.exploded === 'boolean' ? { exploded: raw.exploded } : {}),
+    ...(raw.isolatedObjectId
+      ? { isolatedObjectId: String(raw.isolatedObjectId).slice(0, 120) }
+      : {}),
+    ...(hidden.length > 0 ? { hiddenObjectIds: hidden } : {}),
+    ...(raw.explanationDepth ? { explanationDepth: raw.explanationDepth } : {}),
+    ...(typeof raw.explainerModeEnabled === 'boolean'
+      ? { explainerModeEnabled: raw.explainerModeEnabled }
+      : {}),
+    ...(raw.cameraPreset ? { cameraPreset: raw.cameraPreset } : {}),
+  });
+
+  return Object.keys(clean).length > 0 ? clean : undefined;
+}
+
 function readLocalSpaces(): SavedSpatialSpace[] {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -210,6 +251,7 @@ export class SpatialPersistenceManager {
     activeView: PresentationViewType;
     simulationValues?: Record<string, number>;
     messages?: Message[];
+    sceneState?: SavedSpatialSceneState;
     existingSpaces?: SavedSpatialSpace[];
   }): Promise<SavedSpatialSpace> {
     const {
@@ -218,6 +260,7 @@ export class SpatialPersistenceManager {
       activeView,
       simulationValues,
       messages,
+      sceneState,
       existingSpaces = [],
     } = params;
 
@@ -237,6 +280,7 @@ export class SpatialPersistenceManager {
     const compactPresentation = sanitizePresentation(presentation);
     const safeSim = sanitizeSimulationValues(simulationValues);
     const safeExcerpt = sanitizeConversationExcerpt(messages);
+    const safeSceneState = sanitizeSceneState(sceneState);
 
     const recordWithoutId = stripUndefined({
       userId: user?.uid || 'local',
@@ -249,6 +293,7 @@ export class SpatialPersistenceManager {
       ...(safeExcerpt && safeExcerpt.length > 0
         ? { conversationExcerpt: safeExcerpt }
         : {}),
+      ...(safeSceneState ? { sceneState: safeSceneState } : {}),
       createdAt,
       updatedAt,
     });
@@ -287,6 +332,7 @@ export class SpatialPersistenceManager {
             ...(safeExcerpt && safeExcerpt.length > 0
               ? { conversationExcerpt: safeExcerpt }
               : {}),
+            ...(safeSceneState ? { sceneState: safeSceneState } : {}),
             updatedAt,
           })
         );

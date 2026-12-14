@@ -1,14 +1,15 @@
 import * as THREE from 'three';
-import { CommunicationState } from '../types';
+import { CommunicationState, ExpressionBlend } from '../types';
 import { RobotRigHandles } from '../3d/Robot3DModel';
 import { GazeSolution } from './GazeTrackingController';
-
 import { RobotBehaviorContext } from './PresentationAwarenessController';
+import { resolveBlendedExpressionProfile } from '../engines/FaceExpressionEngine';
 
 export interface HeadAlignmentInput {
   dt: number;
   elapsed: number;
   faceState: CommunicationState;
+  expressionBlend?: ExpressionBlend;
   behaviorContext?: RobotBehaviorContext;
   speechAmplitude: number;
   isSpeaking: boolean;
@@ -17,8 +18,9 @@ export interface HeadAlignmentInput {
 }
 
 /**
- * Distributes camera-locked gaze naturally across neck (~32%), head (~68%),
- * optical eye pupils, brow posture, collar glow, and speech-synced mouth articulation.
+ * Distributes camera-locked gaze across neck (~32%) and head (~68%), while driving
+ * smooth facial expressions across optical eyes, pupils, eyebrows (height & tilt),
+ * mouth curve, collar glow, and audio-synced mouth articulation.
  */
 export class HeadAlignmentController {
   update(rig: RobotRigHandles, input: HeadAlignmentInput): void {
@@ -26,12 +28,15 @@ export class HeadAlignmentController {
       dt,
       elapsed,
       faceState,
+      expressionBlend,
       behaviorContext = 'neutral',
       speechAmplitude,
       isSpeaking,
       reducedMotion,
       gaze,
     } = input;
+
+    const expr = resolveBlendedExpressionProfile(expressionBlend, faceState);
 
     const neckYaw = gaze.targetYaw * 0.32;
     const neckPitch = gaze.targetPitch * 0.28;
@@ -70,10 +75,46 @@ export class HeadAlignmentController {
       dt
     );
 
-    // Optical eye domes & pupils
-    rig.eyeLeftGroup.scale.y = gaze.eyeScaleY;
-    rig.eyeRightGroup.scale.y = gaze.eyeScaleY;
+    // Optical eye domes: smooth expression aperture + natural asymmetry + blink factor
+    const blinkMultiplier = 1 - gaze.blinkFactor * 0.93;
+    const leftEyeTargetY = THREE.MathUtils.clamp(
+      (expr.eyeScaleY - expr.eyeAsymmetry * 0.5) * blinkMultiplier,
+      0.06,
+      1.15
+    );
+    const rightEyeTargetY = THREE.MathUtils.clamp(
+      (expr.eyeScaleY + expr.eyeAsymmetry * 0.5) * blinkMultiplier,
+      0.06,
+      1.15
+    );
+    const eyeDampY = gaze.blinkFactor > 0.02 ? 32 : 12;
 
+    rig.eyeLeftGroup.scale.y = THREE.MathUtils.damp(
+      rig.eyeLeftGroup.scale.y,
+      leftEyeTargetY,
+      eyeDampY,
+      dt
+    );
+    rig.eyeRightGroup.scale.y = THREE.MathUtils.damp(
+      rig.eyeRightGroup.scale.y,
+      rightEyeTargetY,
+      eyeDampY,
+      dt
+    );
+    rig.eyeLeftGroup.scale.x = THREE.MathUtils.damp(
+      rig.eyeLeftGroup.scale.x,
+      expr.eyeScaleX,
+      12,
+      dt
+    );
+    rig.eyeRightGroup.scale.x = THREE.MathUtils.damp(
+      rig.eyeRightGroup.scale.x,
+      expr.eyeScaleX,
+      12,
+      dt
+    );
+
+    // Pupils position + expressive subtle dilation
     rig.pupilLeft.position.x = THREE.MathUtils.damp(
       rig.pupilLeft.position.x,
       gaze.pupilX,
@@ -99,34 +140,48 @@ export class HeadAlignmentController {
       dt
     );
 
-    // Delicate brow articulation
-    let browLift = 0;
-    if (faceState === 'listening' || faceState === 'understanding' || behaviorContext === 'greeting') {
-      browLift = 0.008;
-    } else if (behaviorContext === 'emphasizing') {
-      browLift = 0.009;
-    } else if (faceState === 'thinking') {
-      browLift = -0.003;
-    } else if (isSpeaking) {
-      browLift = speechAmplitude * 0.007;
-    }
+    rig.pupilLeft.scale.x = THREE.MathUtils.damp(rig.pupilLeft.scale.x, expr.pupilScale, 10, dt);
+    rig.pupilLeft.scale.y = THREE.MathUtils.damp(rig.pupilLeft.scale.y, expr.pupilScale, 10, dt);
+    rig.pupilRight.scale.x = THREE.MathUtils.damp(rig.pupilRight.scale.x, expr.pupilScale, 10, dt);
+    rig.pupilRight.scale.y = THREE.MathUtils.damp(rig.pupilRight.scale.y, expr.pupilScale, 10, dt);
+
+    // Delicate expressive eyebrow articulation (vertical lift + inner/outer tilt)
+    const speechBrowBeat =
+      isSpeaking && faceState !== 'listening'
+        ? speechAmplitude * 0.0055
+        : 0;
+    const contextEmphasisLift = behaviorContext === 'emphasizing' ? 0.004 : 0;
+    const extraBrowLift = speechBrowBeat + contextEmphasisLift + gaze.listeningBrowPulse;
 
     rig.browLeft.position.y = THREE.MathUtils.damp(
       rig.browLeft.position.y,
-      0.114 + browLift,
-      11,
+      0.114 + expr.browLeftY + extraBrowLift,
+      11.5,
       dt
     );
     rig.browRight.position.y = THREE.MathUtils.damp(
       rig.browRight.position.y,
-      0.114 + (faceState === 'thinking' ? 0.004 : browLift),
-      11,
+      0.114 + expr.browRightY + extraBrowLift,
+      11.5,
+      dt
+    );
+    rig.browLeft.rotation.z = THREE.MathUtils.damp(
+      rig.browLeft.rotation.z,
+      expr.browLeftRotZ,
+      11.5,
+      dt
+    );
+    rig.browRight.rotation.z = THREE.MathUtils.damp(
+      rig.browRight.rotation.z,
+      expr.browRightRotZ,
+      11.5,
       dt
     );
 
-    // Speech-driven mouth articulation
-    const amp = isSpeaking ? THREE.MathUtils.clamp(speechAmplitude, 0.04, 1) : 0;
-    const isActivelyOpening = isSpeaking && amp > 0.06;
+    // Strictly closed mouth when listening (never triggers lip movement on user voice or silence)
+    const canArticulateSpeech = isSpeaking && faceState !== 'listening';
+    const amp = canArticulateSpeech ? THREE.MathUtils.clamp(speechAmplitude, 0.04, 1) : 0;
+    const isActivelyOpening = canArticulateSpeech && amp > 0.06;
 
     if (isActivelyOpening) {
       rig.mouthAperture.visible = true;
@@ -138,9 +193,9 @@ export class HeadAlignmentController {
         0.92
       );
       const targetScaleX = THREE.MathUtils.clamp(
-        0.95 + (1 - amp) * 0.28,
-        0.88,
-        1.24
+        (0.92 + (1 - amp) * 0.26) * expr.speakingWidthBias,
+        0.82,
+        1.32
       );
 
       rig.mouthAperture.scale.y = THREE.MathUtils.damp(
@@ -158,23 +213,42 @@ export class HeadAlignmentController {
     } else {
       rig.mouthAperture.visible = false;
       rig.mouthCurve.visible = true;
-      const smileX =
-        faceState === 'understanding' ? 1.08 : faceState === 'thinking' ? 0.88 : 1.0;
-      const smileY = faceState === 'thinking' ? 0.45 : 1.0;
-      rig.mouthCurve.scale.x = THREE.MathUtils.damp(rig.mouthCurve.scale.x, smileX, 10, dt);
-      rig.mouthCurve.scale.y = THREE.MathUtils.damp(rig.mouthCurve.scale.y, smileY, 10, dt);
+      rig.mouthCurve.scale.x = THREE.MathUtils.damp(
+        rig.mouthCurve.scale.x,
+        expr.mouthCurveScaleX,
+        10.5,
+        dt
+      );
+      rig.mouthCurve.scale.y = THREE.MathUtils.damp(
+        rig.mouthCurve.scale.y,
+        expr.mouthCurveScaleY,
+        10.5,
+        dt
+      );
+      rig.mouthCurve.position.y = THREE.MathUtils.damp(
+        rig.mouthCurve.position.y,
+        -0.072 + expr.mouthCurvePosY,
+        10.5,
+        dt
+      );
+      rig.mouthCurve.rotation.z = THREE.MathUtils.damp(
+        rig.mouthCurve.rotation.z,
+        expr.mouthCurveRotZ,
+        10.5,
+        dt
+      );
     }
 
     // Subtle collar status ring (#647F9B)
-    let targetGlow = 0.04;
+    let targetGlow = 0.04 + expr.collarGlowBias;
     if (faceState === 'listening') {
       targetGlow = 0.34 + (reducedMotion ? 0 : Math.sin(elapsed * 3.5) * 0.08);
     } else if (faceState === 'thinking') {
       targetGlow = 0.24 + (reducedMotion ? 0 : Math.sin(elapsed * 2.4) * 0.06);
     } else if (faceState === 'understanding') {
-      targetGlow = 0.3;
-    } else if (isSpeaking) {
-      targetGlow = 0.18 + amp * 0.22;
+      targetGlow = 0.28 + expr.collarGlowBias * 0.5;
+    } else if (canArticulateSpeech) {
+      targetGlow = 0.16 + amp * 0.22 + expr.collarGlowBias * 0.4;
     }
 
     rig.collarIndicatorMat.emissiveIntensity = THREE.MathUtils.damp(

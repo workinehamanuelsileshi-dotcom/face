@@ -5,12 +5,14 @@ import {
   ExplainerActionType,
   ExplainerSubjectDomain,
   ExplanationDepth,
+  ExpressionBlend,
   InteractionEventType,
   Message,
   PresentationCard,
   PresentationPayload,
   PresentationViewType,
   RenderQualityMode,
+  SavedSpatialSceneState,
   SavedSpatialSpace,
   SpatialAnchorKind,
   SpatialSceneCommand,
@@ -20,6 +22,9 @@ import { IntentClassificationEngine } from '../engines/IntentClassificationEngin
 import { NewsPresentationEngine } from '../engines/NewsPresentationEngine';
 import { ResearchPresentationEngine } from '../engines/ResearchPresentationEngine';
 import { ExplanationStructureEngine } from '../engines/ExplanationStructureEngine';
+import { CompanionPersonalityEngine } from '../engines/CompanionPersonalityEngine';
+import { ConversationalHumorEngine } from '../engines/ConversationalHumorEngine';
+import { EmotionContextInterpreter } from '../engines/EmotionContextInterpreter';
 import { useConversationContextManager } from './ConversationContextManager';
 import { usePresentationModeController } from './PresentationModeController';
 import { useSpatialCameraController } from './SpatialCameraController';
@@ -35,6 +40,7 @@ import { usePresenterSynchronizationController } from './PresenterSynchronizatio
 import { useExplainerModeController } from './ExplainerModeController';
 import { SpatialVoiceCommandController } from './SpatialVoiceCommandController';
 import { SpatialPersistenceManager } from './SpatialPersistenceManager';
+import type { SpeechCueOptions } from './VoiceInteractionController';
 
 interface UseAdaptiveInteractionOptions {
   faceState: CommunicationState;
@@ -44,6 +50,7 @@ interface UseAdaptiveInteractionOptions {
   autoListen: boolean;
   isVoiceActive: boolean;
   reducedMotion: boolean;
+  onExpressionChange?: (blend: ExpressionBlend) => void;
   sendEvent: (
     event: InteractionEventType,
     _emotion?: unknown,
@@ -52,13 +59,26 @@ interface UseAdaptiveInteractionOptions {
   clearError: () => void;
   speakText: (
     text: string,
-    options?: { preloadedAudioBase64?: string | null; onEnded?: () => void }
+    options?: {
+      preloadedAudioBase64?: string | null;
+      onEnded?: () => void;
+      emotion?: ExpressionBlend['primary'];
+      tone?: ExpressionBlend['deliveryTone'];
+    }
   ) => Promise<void>;
   beginSpeechStream: (
     onAllEnded?: () => void,
-    onSentenceStart?: (index: number, sentence: string) => void
+    onSentenceStart?: (
+      index: number,
+      sentence: string,
+      cue?: SpeechCueOptions
+    ) => void
   ) => number;
-  enqueueSpeechSentence: (sentence: string, genId: number) => void;
+  enqueueSpeechSentence: (
+    sentence: string,
+    genId: number,
+    cue?: SpeechCueOptions
+  ) => void;
   finishSpeechStream: (genId: number) => void;
   stopSpeaking: (fromInterrupt?: boolean) => void;
   abortRecognition: () => void;
@@ -92,6 +112,7 @@ export function useAdaptiveInteractionController({
   autoListen,
   isVoiceActive,
   reducedMotion,
+  onExpressionChange,
   sendEvent,
   clearError,
   speakText,
@@ -107,6 +128,7 @@ export function useAdaptiveInteractionController({
     messagesRef,
     sessionIdRef,
     appendMessage,
+    replaceMessages,
     buildPresentationContext,
   } = useConversationContextManager();
 
@@ -184,6 +206,15 @@ export function useAdaptiveInteractionController({
   const [simulationValues, setSimulationValues] = useState<Record<string, number>>(
     {}
   );
+  const [isExploded, setIsExploded] = useState(false);
+  const [isolatedObjectId, setIsolatedObjectId] = useState<string | null>(null);
+  const [hiddenObjectIds, setHiddenObjectIds] = useState<string[]>([]);
+  const [selectedGraphEntityId, setSelectedGraphEntityId] = useState<string | null>(null);
+  const [clarificationState, setClarificationState] = useState<{
+    prompt: string;
+    action: 'isolate' | 'hide' | 'focus';
+    options: string[];
+  } | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [savedSpaces, setSavedSpaces] = useState<SavedSpatialSpace[]>([]);
@@ -191,7 +222,13 @@ export function useAdaptiveInteractionController({
 
   const selected3DObjectRef = useRef<SpatialSelectionInfo | null>(null);
   selected3DObjectRef.current = selected3DObject;
+  const simulationValuesRef = useRef<Record<string, number>>({});
+  simulationValuesRef.current = simulationValues;
   const commandNonceRef = useRef(1);
+  const personalityEngineRef = useRef<CompanionPersonalityEngine | null>(null);
+  if (!personalityEngineRef.current) {
+    personalityEngineRef.current = new CompanionPersonalityEngine();
+  }
 
   useEffect(() => {
     const unsub = SpatialPersistenceManager.subscribeAuth((user, ready) => {
@@ -222,6 +259,10 @@ export function useAdaptiveInteractionController({
       next[p.id] = p.value;
     });
     setSimulationValues(next);
+    setIsExploded(false);
+    setIsolatedObjectId(null);
+    setHiddenObjectIds([]);
+    setSelectedGraphEntityId(pres.knowledgeGraph?.entities[0]?.id || null);
   }, []);
 
   const dispatchSceneCommand = useCallback(
@@ -231,6 +272,31 @@ export function useAdaptiveInteractionController({
         ...cmd,
         nonce: commandNonceRef.current,
       });
+
+      if (cmd.type === 'expand_object') {
+        setIsExploded(true);
+      } else if (cmd.type === 'collapse_object') {
+        setIsExploded(false);
+      } else if (cmd.type === 'isolate_object') {
+        const target = cmd.targetId || selected3DObjectRef.current?.id || null;
+        if (target) {
+          setIsolatedObjectId(target);
+          setHiddenObjectIds((prev) => prev.filter((id) => id !== target));
+        }
+      } else if (cmd.type === 'hide_object') {
+        const target = cmd.targetId || selected3DObjectRef.current?.id || null;
+        if (target) {
+          setHiddenObjectIds((prev) => (prev.includes(target) ? prev : [...prev, target]));
+          if (selected3DObjectRef.current?.id === target) {
+            setSelected3DObject(null);
+          }
+        }
+      } else if (cmd.type === 'show_whole_system' || cmd.type === 'reset_view') {
+        setIsolatedObjectId(null);
+        setHiddenObjectIds([]);
+        setIsExploded(false);
+      }
+
       if (cmd.type === 'focus_relationship' || cmd.type === 'compare_objects') {
         researchOrchestrator.setPresentationStage('relationship_demo');
       } else if (cmd.type === 'show_whole_system') {
@@ -311,19 +377,25 @@ export function useAdaptiveInteractionController({
       stopSpeaking(false);
       abortRecognition();
       clearError();
+      setClarificationState(null);
 
       const targetDepth = options?.overrideDepth || explainer.depthRef.current;
 
-      // Instant 3D Spatial Voice/Text Command Interceptor (zoom, rotate, reset, ordinal bar/node focus, dual compare)
+      // Instant 3D Spatial Voice/Text Command Interceptor (zoom, rotate, reset, sim params, disambiguation, dual compare)
       const spatialCmd = !activeAttachment
         ? SpatialVoiceCommandController.resolve({
             input: effectiveInputText,
             activePresentation: presentationCtrl.activePresentation,
             selectedObject: selected3DObjectRef.current,
+            simulationValues: simulationValuesRef.current,
           })
         : null;
 
       if (spatialCmd) {
+        if (spatialCmd.simulationUpdate) {
+          const { paramId, value } = spatialCmd.simulationUpdate;
+          setSimulationValues((prev) => ({ ...prev, [paramId]: value }));
+        }
         if (spatialCmd.sceneCommand) {
           dispatchSceneCommand(spatialCmd.sceneCommand);
         }
@@ -349,6 +421,16 @@ export function useAdaptiveInteractionController({
 
         if (spatialCmd.handledLocally) {
           const ackText = spatialCmd.spokenAck || 'Updated the 3D spatial view.';
+          if (
+            spatialCmd.needsClarification &&
+            spatialCmd.clarificationOptions?.length
+          ) {
+            setClarificationState({
+              prompt: ackText,
+              action: spatialCmd.clarificationAction || 'focus',
+              options: spatialCmd.clarificationOptions,
+            });
+          }
           appendMessage({
             id: `${Date.now()}_u`,
             role: 'user',
@@ -411,6 +493,10 @@ export function useAdaptiveInteractionController({
         setSelected3DObject(null);
         setHovered3DObject(null);
         setExplainerDomain('general');
+        setIsExploded(false);
+        setIsolatedObjectId(null);
+        setHiddenObjectIds([]);
+        setSelectedGraphEntityId(null);
       } else if (
         (intent.commandType === 'switch_view' ||
           intent.commandType === 'show_sources') &&
@@ -475,6 +561,12 @@ export function useAdaptiveInteractionController({
       researchOrchestrator.beginTurn(adaptivePlan.shouldRunResearchSequence);
       sendEvent('USER_SUBMITS_MESSAGE');
 
+      const { personalityContext, humorAssessment } =
+        personalityEngineRef.current!.prepareTurnContext(
+          effectiveInputText,
+          messagesRef.current
+        );
+
       const tier = ResponseLatencyController.resolveTier(intent);
       const timeoutMs = ResponseLatencyController.getTimeoutMs(tier);
       const abortController = new AbortController();
@@ -488,15 +580,20 @@ export function useAdaptiveInteractionController({
             startListening();
           }
         },
-        (sentenceIdx) => {
+        (sentenceIdx, _sentenceText, cue) => {
           explainer.markSentenceStarted(sentenceIdx);
           presenterSync.syncWithSpokenSentence(sentenceIdx);
+          if (cue?.blend) {
+            onExpressionChange?.(cue.blend);
+          }
         }
       );
 
       let sentAnySentence = false;
       let openedPresentation = false;
       let acknowledgedStream = false;
+      let prevStreamedSentence = '';
+      let latestServerCue: ExpressionBlend | null = null;
 
       const finishTurnUi = () => {
         if (isProcessingRef.current) {
@@ -536,6 +633,7 @@ export function useAdaptiveInteractionController({
               messages: modelMessages,
               intent,
               presentationContext: snapshot,
+              personalityContext,
               attachment: activeAttachment,
               explainerMode: Boolean(
                 intent.isExplainerRequest || explainer.explainerModeRef.current
@@ -551,6 +649,10 @@ export function useAdaptiveInteractionController({
               onSourcesPreview: (sources, groundingMode) => {
                 researchOrchestrator.handleSourcesDiscovered(sources, groundingMode);
               },
+              onCompanionCue: (cue) => {
+                latestServerCue = cue;
+                onExpressionChange?.(cue);
+              },
               onTextDelta: (accumulated) => {
                 if (!acknowledgedStream) {
                   acknowledgedStream = true;
@@ -558,14 +660,38 @@ export function useAdaptiveInteractionController({
                 }
                 setLiveCaption({ role: 'assistant', text: accumulated });
               },
-              onSentenceReady: (sentence) => {
+              onSentenceReady: (sentence, idx, sentenceCue) => {
                 sentAnySentence = true;
                 if (!acknowledgedStream) {
                   acknowledgedStream = true;
                   sendEvent('AI_UNDERSTOOD');
                 }
                 finishTurnUi();
-                enqueueSpeechSentence(sentence, speechGenId);
+                const timing = ConversationalHumorEngine.analyzeSentenceTiming(
+                  sentence,
+                  idx,
+                  prevStreamedSentence
+                );
+                prevStreamedSentence = sentence;
+                const resolvedBlend = EmotionContextInterpreter.interpret({
+                  faceState: 'speaking',
+                  userText: effectiveInputText,
+                  assistantText: sentence,
+                  isSpeaking: true,
+                  serverCue: timing.emotionOverride
+                    ? {
+                        primary: timing.emotionOverride,
+                        deliveryTone: timing.toneOverride,
+                      }
+                    : sentenceCue || latestServerCue,
+                });
+                onExpressionChange?.(resolvedBlend);
+                enqueueSpeechSentence(sentence, speechGenId, {
+                  emotion: resolvedBlend.primary,
+                  tone: resolvedBlend.deliveryTone,
+                  pauseBeforeMs: timing.pauseBeforeMs,
+                  blend: resolvedBlend,
+                });
               },
               onPresentation: (presentation, targetView, focusCardId) => {
                 openedPresentation = true;
@@ -597,6 +723,7 @@ export function useAdaptiveInteractionController({
             voiceName: voiceNameRef.current || 'Kore',
             intent,
             presentationContext: snapshot,
+            personalityContext,
             attachment: activeAttachment,
             explainerMode: Boolean(
               intent.isExplainerRequest || explainer.explainerModeRef.current
@@ -611,11 +738,28 @@ export function useAdaptiveInteractionController({
             presentation: fallback.presentation || null,
             focusCardId: fallback.focusCardId || null,
             targetView: fallback.targetView || null,
+            companionCue: fallback.companionCue,
             modelUsed: fallback.modelUsed,
           };
         }
 
         clearTimeout(timeoutId);
+
+        personalityEngineRef.current!.recordAssistantReply(
+          result.response,
+          humorAssessment.shouldUseHumor || result.companionCue?.primary === 'amused'
+        );
+
+        const finalBlend =
+          result.companionCue ||
+          latestServerCue ||
+          EmotionContextInterpreter.interpret({
+            faceState: 'speaking',
+            userText: effectiveInputText,
+            assistantText: result.response,
+            isSpeaking: true,
+          });
+        onExpressionChange?.(finalBlend);
 
         explainer.recordSpokenResponse(result.response);
         appendMessage({
@@ -690,7 +834,11 @@ export function useAdaptiveInteractionController({
         finishTurnUi();
 
         if (!sentAnySentence && result.response.trim()) {
-          enqueueSpeechSentence(result.response, speechGenId);
+          enqueueSpeechSentence(result.response, speechGenId, {
+            emotion: finalBlend.primary,
+            tone: finalBlend.deliveryTone,
+            blend: finalBlend,
+          });
         }
         finishSpeechStream(speechGenId);
       } catch (err: any) {
@@ -721,6 +869,8 @@ export function useAdaptiveInteractionController({
       explainer,
       finishSpeechStream,
       initSimulationValues,
+      messagesRef,
+      onExpressionChange,
       presentationCtrl,
       presenterSync,
       researchOrchestrator,
@@ -768,6 +918,9 @@ export function useAdaptiveInteractionController({
   const handleSelect3DObject = useCallback(
     (info: SpatialSelectionInfo | null) => {
       setSelected3DObject(info);
+      if (info?.kind === 'graph_node') {
+        setSelectedGraphEntityId(info.id);
+      }
       if (
         info?.kind === 'chart_bar' &&
         presentationCtrl.activePresentation?.chart?.data
@@ -846,18 +999,35 @@ export function useAdaptiveInteractionController({
     setHovered3DObject(null);
     setExplainerDomain('general');
     setSimulationValues({});
+    setIsExploded(false);
+    setIsolatedObjectId(null);
+    setHiddenObjectIds([]);
+    setSelectedGraphEntityId(null);
+    setClarificationState(null);
   }, [explainer, presentationCtrl, researchOrchestrator, stopSpeaking]);
 
   const restoreSavedSpace = useCallback(
     (space: SavedSpatialSpace) => {
       stopSpeaking(false);
+      setClarificationState(null);
+
+      const savedScene = space.sceneState;
+      const targetDepth = savedScene?.explanationDepth || explainer.depthRef.current;
+      if (savedScene?.explanationDepth) {
+        explainer.setDepth(savedScene.explanationDepth);
+      }
+      if (typeof savedScene?.explainerModeEnabled === 'boolean') {
+        explainer.setExplainerActive(savedScene.explainerModeEnabled);
+      }
+
       const enriched = enrichPresentation(
         {
           ...space.presentation,
           savedSpaceId: space.id,
         },
-        explainer.depthRef.current
+        targetDepth
       );
+
       const nextSim: Record<string, number> = {};
       enriched.spatialScene?.simulationParameters?.forEach((p) => {
         const savedVal = space.simulationValues?.[p.id];
@@ -867,12 +1037,51 @@ export function useAdaptiveInteractionController({
             : p.value;
       });
       setSimulationValues(nextSim);
+
+      if (space.conversationExcerpt && space.conversationExcerpt.length > 0) {
+        const baseTs = space.updatedAt || Date.now();
+        replaceMessages(
+          space.conversationExcerpt.map((entry, idx) => ({
+            id: `restored_${space.id}_${idx}`,
+            role: entry.role === 'user' ? 'user' : 'assistant',
+            content: entry.content,
+            timestamp: baseTs + idx,
+          }))
+        );
+      }
+
       presentationCtrl.openPresentation(enriched, space.activeView);
-      researchOrchestrator.handlePresentationReady(enriched, enriched.focusCardId);
+      const focusCard = savedScene?.selectedCardId || enriched.focusCardId;
+      researchOrchestrator.handlePresentationReady(enriched, focusCard);
+
+      if (savedScene?.selectedCardId) {
+        presentationCtrl.selectCard(savedScene.selectedCardId);
+      }
+
+      const restoredSelection: SpatialSelectionInfo | null =
+        savedScene?.selected3DObjectId
+          ? {
+              id: savedScene.selected3DObjectId,
+              kind: savedScene.selected3DObjectKind || 'explainer_part',
+              label:
+                savedScene.selected3DObjectLabel || savedScene.selected3DObjectId,
+            }
+          : null;
+      setSelected3DObject(restoredSelection);
+      setIsExploded(Boolean(savedScene?.exploded));
+      setIsolatedObjectId(savedScene?.isolatedObjectId || null);
+      setHiddenObjectIds(savedScene?.hiddenObjectIds || []);
+      setSelectedGraphEntityId(
+        savedScene?.selectedGraphEntityId ||
+          enriched.knowledgeGraph?.entities[0]?.id ||
+          null
+      );
+
       setLiveCaption({
         role: 'assistant',
         text: `Loaded saved workspace "${space.title}".`,
       });
+
       Object.entries(nextSim).forEach(([paramId, value]) => {
         dispatchSceneCommand({
           type: 'set_simulation_param',
@@ -880,11 +1089,19 @@ export function useAdaptiveInteractionController({
           simulationParamValue: value,
         });
       });
+
+      if (savedScene) {
+        dispatchSceneCommand({
+          type: 'restore_scene_state',
+          sceneState: savedScene,
+        });
+      }
     },
     [
       dispatchSceneCommand,
-      explainer.depthRef,
+      explainer,
       presentationCtrl,
+      replaceMessages,
       researchOrchestrator,
       stopSpeaking,
     ]
@@ -895,12 +1112,32 @@ export function useAdaptiveInteractionController({
     if (!active || isSavingSpace) return;
     setIsSavingSpace(true);
     try {
+      const sceneState: SavedSpatialSceneState = {
+        selectedCardId: presentationCtrl.selectedCardId || undefined,
+        selected3DObjectId: selected3DObjectRef.current?.id,
+        selected3DObjectKind: selected3DObjectRef.current?.kind,
+        selected3DObjectLabel: selected3DObjectRef.current?.label,
+        selectedGraphEntityId: selectedGraphEntityId || undefined,
+        exploded: isExploded,
+        isolatedObjectId: isolatedObjectId || undefined,
+        hiddenObjectIds: hiddenObjectIds.length > 0 ? hiddenObjectIds : undefined,
+        explanationDepth: explainer.depthRef.current,
+        explainerModeEnabled: explainer.explainerModeRef.current,
+        cameraPreset:
+          presentationCtrl.mode === 'intelligence'
+            ? selected3DObjectRef.current
+              ? 'focus_object'
+              : 'wide_presenter'
+            : 'closeup',
+      };
+
       const saved = await SpatialPersistenceManager.saveSpace({
         user: currentUser,
         presentation: active,
         activeView: presentationCtrl.activeView,
         simulationValues,
         messages: messagesRef.current,
+        sceneState,
         existingSpaces: savedSpaces,
       });
       presentationCtrl.setSavedSpaceId(saved.id);
@@ -922,10 +1159,16 @@ export function useAdaptiveInteractionController({
     }
   }, [
     currentUser,
+    explainer.depthRef,
+    explainer.explainerModeRef,
+    hiddenObjectIds,
+    isExploded,
     isSavingSpace,
+    isolatedObjectId,
     messagesRef,
     presentationCtrl,
     savedSpaces,
+    selectedGraphEntityId,
     simulationValues,
   ]);
 
@@ -985,6 +1228,21 @@ export function useAdaptiveInteractionController({
     [explainer]
   );
 
+  const resolveClarificationOption = useCallback(
+    (option: string) => {
+      const action = clarificationState?.action || 'focus';
+      setClarificationState(null);
+      const prefix =
+        action === 'isolate'
+          ? 'Isolate '
+          : action === 'hide'
+          ? 'Hide '
+          : 'Focus on ';
+      void submitUserInput(`${prefix}${option}`);
+    },
+    [clarificationState, submitUserInput]
+  );
+
   return {
     messages,
     messagesRef,
@@ -1018,6 +1276,13 @@ export function useAdaptiveInteractionController({
     hovered3DObject,
     explainerDomain,
     sceneCommand,
+    isExploded,
+    isolatedObjectId,
+    hiddenObjectIds,
+    selectedGraphEntityId,
+    setSelectedGraphEntityId,
+    clarificationState,
+    resolveClarificationOption,
     simulationValues,
     setSimulationParam,
     resetSimulationParams,

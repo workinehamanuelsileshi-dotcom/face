@@ -1,6 +1,8 @@
 import {
   AttachmentPayload,
+  CompanionPersonalityContext,
   ExplanationDepth,
+  ExpressionBlend,
   IntentClassificationResult,
   Message,
   PresentationContextSnapshot,
@@ -16,8 +18,13 @@ export interface StreamTurnCallbacks {
     sources: PresentationSource[],
     groundingMode: string
   ) => void;
+  onCompanionCue?: (cue: ExpressionBlend) => void;
   onTextDelta?: (accumulated: string, delta: string) => void;
-  onSentenceReady?: (sentence: string, index: number) => void;
+  onSentenceReady?: (
+    sentence: string,
+    index: number,
+    companionCue?: ExpressionBlend
+  ) => void;
   onPresentation?: (
     presentation: PresentationPayload,
     targetView?: PresentationViewType | null,
@@ -40,13 +47,14 @@ export interface StreamTurnResult {
   presentation: PresentationPayload | null;
   focusCardId: string | null;
   targetView: PresentationViewType | null;
+  companionCue?: ExpressionBlend;
   modelUsed?: string;
   latencyMs?: number;
 }
 
 /**
- * Streams AI tokens, sentence-level audio triggers, and progressive spatial
- * presentations over Server-Sent Events (/api/assistant/stream).
+ * Streams AI tokens, expressive companion cues, sentence-level audio triggers,
+ * and progressive spatial presentations over Server-Sent Events (/api/assistant/stream).
  */
 export class StreamingResponseController {
   static async streamTurn(
@@ -55,6 +63,7 @@ export class StreamingResponseController {
       messages: Message[];
       intent: IntentClassificationResult;
       presentationContext: PresentationContextSnapshot;
+      personalityContext?: CompanionPersonalityContext | null;
       attachment?: AttachmentPayload | null;
       explainerMode?: boolean;
       explanationDepth?: ExplanationDepth;
@@ -72,6 +81,7 @@ export class StreamingResponseController {
         messages: params.messages,
         intentHint: params.intent,
         presentationContext: params.presentationContext,
+        personalityContext: params.personalityContext || null,
         attachment: params.attachment || null,
         explainerMode: Boolean(params.explainerMode),
         explanationDepth: params.explanationDepth || 'standard',
@@ -88,6 +98,7 @@ export class StreamingResponseController {
     let accumulatedText = '';
     let finalDone: StreamTurnResult | null = null;
     let latestPresentation: PresentationPayload | null = null;
+    let latestCue: ExpressionBlend | undefined;
 
     while (true) {
       const { value, done } = await reader.read();
@@ -119,11 +130,21 @@ export class StreamingResponseController {
             Array.isArray(evt.sources) ? evt.sources : [],
             String(evt.groundingMode || 'live-search')
           );
+        } else if (evt.type === 'companion_cue' && evt.cue) {
+          latestCue = evt.cue as ExpressionBlend;
+          callbacks.onCompanionCue?.(latestCue);
         } else if (evt.type === 'text_delta' && typeof evt.delta === 'string') {
           accumulatedText += evt.delta;
           callbacks.onTextDelta?.(accumulatedText, evt.delta);
         } else if (evt.type === 'sentence_ready' && typeof evt.sentence === 'string') {
-          callbacks.onSentenceReady?.(evt.sentence, Number(evt.index || 0));
+          const sentenceCue = evt.companionCue
+            ? (evt.companionCue as ExpressionBlend)
+            : latestCue;
+          callbacks.onSentenceReady?.(
+            evt.sentence,
+            Number(evt.index || 0),
+            sentenceCue
+          );
         } else if (evt.type === 'presentation' && evt.presentation) {
           latestPresentation = evt.presentation;
           callbacks.onPresentation?.(
@@ -141,6 +162,7 @@ export class StreamingResponseController {
             presentation: evt.presentation || latestPresentation || null,
             focusCardId: evt.focusCardId || null,
             targetView: evt.targetView || null,
+            companionCue: evt.companionCue || latestCue,
             modelUsed: evt.modelUsed,
             latencyMs: evt.latencyMs,
           };

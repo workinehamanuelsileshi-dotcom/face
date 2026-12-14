@@ -78,6 +78,10 @@
         "presentation": { "type": "object" },
         "simulationValues": { "type": "object" },
         "conversationExcerpt": { "type": "array" },
+        "sceneState": {
+          "type": "object",
+          "description": "Persisted 3D selection, isolation, hidden parts, exploded state, depth, and camera focus preset"
+        },
         "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" }
       },

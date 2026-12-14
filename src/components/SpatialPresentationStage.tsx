@@ -27,6 +27,7 @@ import {
   ExplainerActionType,
   ExplainerSubjectDomain,
   ExplanationDepth,
+  ExpressionBlend,
   NewsArticleItem,
   PresentationCard,
   PresentationMode,
@@ -57,6 +58,7 @@ interface SpatialPresentationStageProps {
   mode: PresentationMode;
   theme: Theme;
   faceState: CommunicationState;
+  expressionBlend?: ExpressionBlend;
   statusLabel: string;
   speechAmplitude: number;
   isSpeaking: boolean;
@@ -117,6 +119,11 @@ interface SpatialPresentationStageProps {
   simulationValues?: Record<string, number>;
   onSimulationParamChange?: (paramId: string, value: number) => void;
   onResetSimulationParams?: () => void;
+  isExploded?: boolean;
+  isolatedObjectId?: string | null;
+  hiddenObjectIds?: string[];
+  selectedGraphEntityId?: string | null;
+  onSelectGraphEntity?: (entityId: string) => void;
   savedSpaces?: SavedSpatialSpace[];
   isSavingSpace?: boolean;
   onSaveCurrentSpace?: () => void;
@@ -146,6 +153,7 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
   mode,
   theme,
   faceState,
+  expressionBlend,
   statusLabel,
   speechAmplitude,
   isSpeaking,
@@ -194,6 +202,11 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
   simulationValues,
   onSimulationParamChange,
   onResetSimulationParams,
+  isExploded = false,
+  isolatedObjectId = null,
+  hiddenObjectIds = [],
+  selectedGraphEntityId = null,
+  onSelectGraphEntity,
   savedSpaces = [],
   isSavingSpace = false,
   onSaveCurrentSpace,
@@ -201,22 +214,7 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
   onDeleteSavedSpace,
 }) => {
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [isExploded, setIsExploded] = useState(false);
-  const [selectedGraphEntityId, setSelectedGraphEntityId] = useState<string | null>(null);
   const [spacesDrawerOpen, setSpacesDrawerOpen] = useState(false);
-
-  useEffect(() => {
-    setIsExploded(false);
-    setSelectedGraphEntityId(
-      activePresentation?.knowledgeGraph?.entities[0]?.id || null
-    );
-  }, [activePresentation?.id]);
-
-  useEffect(() => {
-    if (selected3DObject?.kind === 'graph_node') {
-      setSelectedGraphEntityId(selected3DObject.id);
-    }
-  }, [selected3DObject]);
 
   const showSpatialOverlay =
     Boolean(activePresentation) && camera.stageReveal > 0.04;
@@ -328,6 +326,7 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
           mode={mode}
           theme={theme}
           faceState={faceState}
+          expressionBlend={expressionBlend}
           researchPhase={researchState.phase}
           speechAmplitude={speechAmplitude}
           isSpeaking={isSpeaking}
@@ -584,10 +583,8 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
                 <button
                   type="button"
                   onClick={() => {
-                    const next = !isExploded;
-                    setIsExploded(next);
                     onDispatchSceneCommand({
-                      type: next ? 'expand_object' : 'collapse_object',
+                      type: isExploded ? 'collapse_object' : 'expand_object',
                     });
                   }}
                   title={isExploded ? 'Collapse 3D assembly' : 'Explode 3D assembly'}
@@ -607,19 +604,21 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
                 <button
                   type="button"
                   onClick={() => {
-                    setIsExploded(false);
                     onDispatchSceneCommand({ type: 'show_whole_system' });
                   }}
                   title="Show whole system"
                   aria-label="Show whole system"
-                  className="h-7 w-7 rounded-lg flex items-center justify-center text-[#4A4A4F] dark:text-slate-300 hover:bg-[#F7F7F7] dark:hover:bg-[#0F213B] transition-colors shrink-0"
+                  className={`h-7 w-7 rounded-lg flex items-center justify-center transition-colors shrink-0 ${
+                    isolatedObjectId || hiddenObjectIds.length > 0
+                      ? 'bg-[#0F213B] dark:bg-[#2563EB] text-white'
+                      : 'text-[#4A4A4F] dark:text-slate-300 hover:bg-[#F7F7F7] dark:hover:bg-[#0F213B]'
+                  }`}
                 >
                   <Eye className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    setIsExploded(false);
                     onDispatchSceneCommand({ type: 'reset_view' });
                   }}
                   title="Reset 3D view & panels"
@@ -734,104 +733,125 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
             {/* Unobstructed Interactive 3D Canvas Zone (pointer-events-none lets every click/drag/wheel reach WebGL directly) */}
             <div className="pointer-events-none flex-1 min-h-[210px] flex flex-col justify-end pb-1">
               <div className="flex flex-wrap items-end justify-between gap-3">
-                {active3DPreview ? (
-                  <div className="pointer-events-auto max-w-[360px] rounded-xl bg-white dark:bg-[#0A1628] border border-[#2563EB]/30 dark:border-[#22D3EE]/35 px-3.5 py-2.5 shadow-sm space-y-1.5">
-                    <div className="flex items-baseline justify-between gap-3">
-                      <span className="text-xs font-semibold text-[#111111] dark:text-slate-100 truncate">
-                        {active3DPreview.label}
-                      </span>
-                      {active3DPreview.metricValue && (
-                        <span className="text-xs font-mono tabular-nums font-semibold text-[#2563EB] dark:text-[#22D3EE] shrink-0">
-                          {active3DPreview.metricValue}
+                <div className="flex flex-wrap items-end gap-3">
+                  {active3DPreview ? (
+                    <div className="pointer-events-auto max-w-[360px] rounded-xl bg-white dark:bg-[#0A1628] border border-[#2563EB]/30 dark:border-[#22D3EE]/35 px-3.5 py-2.5 shadow-sm space-y-1.5">
+                      <div className="flex items-baseline justify-between gap-3">
+                        <span className="text-xs font-semibold text-[#111111] dark:text-slate-100 truncate">
+                          {active3DPreview.label}
                         </span>
+                        {active3DPreview.metricValue && (
+                          <span className="text-xs font-mono tabular-nums font-semibold text-[#2563EB] dark:text-[#22D3EE] shrink-0">
+                            {active3DPreview.metricValue}
+                          </span>
+                        )}
+                      </div>
+                      {active3DPreview.subtitle && (
+                        <div className="text-[11px] text-[#76767C] dark:text-slate-400">
+                          {active3DPreview.subtitle}
+                        </div>
+                      )}
+                      {active3DPreview.detail && (
+                        <p className="text-[11px] leading-relaxed text-[#4A4A4F] dark:text-slate-300 line-clamp-2">
+                          {active3DPreview.detail}
+                        </p>
+                      )}
+                      {selected3DObject && (
+                        <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onAskAboutSelected3DObject(selected3DObject)}
+                            className="px-2.5 py-1 rounded-lg bg-[#0F213B] dark:bg-[#2563EB] text-white text-[11px] font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+                          >
+                            Explain this
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatchSceneCommand({
+                                type: 'zoom_in',
+                                targetId: selected3DObject.id,
+                              })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] text-[11px] font-medium text-[#111111] dark:text-slate-200 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Focus closer
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatchSceneCommand({
+                                type: 'isolate_object',
+                                targetId: selected3DObject.id,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] text-[11px] font-medium text-[#111111] dark:text-slate-200 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Isolate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatchSceneCommand({
+                                type: 'hide_object',
+                                targetId: selected3DObject.id,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] text-[11px] font-medium text-[#76767C] dark:text-slate-400 hover:text-[#111111] dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Hide
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSelect3DObject(null)}
+                            className="px-2 py-1 rounded-lg text-[11px] font-medium text-[#76767C] dark:text-slate-400 hover:text-[#111111] dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+                          >
+                            Clear
+                          </button>
+                        </div>
                       )}
                     </div>
-                    {active3DPreview.subtitle && (
-                      <div className="text-[11px] text-[#76767C] dark:text-slate-400">
-                        {active3DPreview.subtitle}
-                      </div>
-                    )}
-                    {active3DPreview.detail && (
-                      <p className="text-[11px] leading-relaxed text-[#4A4A4F] dark:text-slate-300 line-clamp-2">
-                        {active3DPreview.detail}
-                      </p>
-                    )}
-                    {selected3DObject && (
-                      <div className="pt-1 flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onAskAboutSelected3DObject(selected3DObject)}
-                          className="px-2.5 py-1 rounded-lg bg-[#0F213B] dark:bg-[#2563EB] text-white text-[11px] font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
-                        >
-                          Explain this
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDispatchSceneCommand({
-                              type: 'zoom_in',
-                              targetId: selected3DObject.id,
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] text-[11px] font-medium text-[#111111] dark:text-slate-200 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Focus closer
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDispatchSceneCommand({
-                              type: 'isolate_object',
-                              targetId: selected3DObject.id,
-                            })
-                          }
-                          className="px-2 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] text-[11px] font-medium text-[#111111] dark:text-slate-200 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Isolate
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDispatchSceneCommand({
-                              type: 'hide_object',
-                              targetId: selected3DObject.id,
-                            })
-                          }
-                          className="px-2 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#EAEAEA] dark:border-[#1E3354] text-[11px] font-medium text-[#76767C] dark:text-slate-400 hover:text-[#111111] dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Hide
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onSelect3DObject(null)}
-                          className="px-2 py-1 rounded-lg text-[11px] font-medium text-[#76767C] dark:text-slate-400 hover:text-[#111111] dark:hover:text-slate-100 whitespace-nowrap shrink-0"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="hidden lg:flex items-center gap-2 text-[11px] text-[#76767C] dark:text-slate-400">
-                    <span>
-                      Drag panels to move · Drag 3D model to rotate · Scroll to zoom
-                    </span>
-                    {activeStatusText && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className={
-                            faceState === 'listening' || isActiveResearching
-                              ? 'text-[#2563EB] dark:text-[#22D3EE] font-medium'
-                              : ''
-                          }
-                        >
-                          {activeStatusText}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                )}
+                  ) : (
+                    <div className="hidden lg:flex items-center gap-2 text-[11px] text-[#76767C] dark:text-slate-400">
+                      <span>
+                        Drag panels to move · Drag 3D model to rotate · Scroll to zoom
+                      </span>
+                      {activeStatusText && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={
+                              faceState === 'listening' || isActiveResearching
+                                ? 'text-[#2563EB] dark:text-[#22D3EE] font-medium'
+                                : ''
+                            }
+                          >
+                            {activeStatusText}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {(isolatedObjectId || hiddenObjectIds.length > 0) && (
+                    <div className="pointer-events-auto rounded-xl bg-white dark:bg-[#0A1628] border border-[#2563EB]/35 dark:border-[#22D3EE]/35 px-3 py-1.5 flex items-center gap-2.5 shadow-sm">
+                      <span className="text-[11px] font-medium text-[#4A4A4F] dark:text-slate-300 whitespace-nowrap">
+                        {isolatedObjectId
+                          ? 'Isolated view active'
+                          : `${hiddenObjectIds.length} hidden`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatchSceneCommand({ type: 'show_whole_system' })
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-[#0F213B] dark:bg-[#2563EB] text-white text-[11px] font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+                      >
+                        Show all
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -972,6 +992,12 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
                         cards={activePresentation.cards}
                         syncedStepIndex={activeProcessStepIndex}
                         reducedMotion={reducedMotion}
+                        onStageFocus={(stage) =>
+                          onDispatchSceneCommand({
+                            type: 'focus_object',
+                            targetId: stage.id,
+                          })
+                        }
                         onExplainStage={(_prompt, stageTitle) =>
                           onExplainerAction('deeper', null, stageTitle)
                         }
@@ -1026,17 +1052,30 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
                     sources={activePresentation.sources}
                     selectedEntityId={selectedGraphEntityId}
                     onSelectEntity={(entityId) => {
-                      setSelectedGraphEntityId(entityId);
+                      onSelectGraphEntity?.(entityId);
                       onDispatchSceneCommand({
                         type: 'focus_object',
                         targetId: entityId,
                       });
                     }}
                     onFocusIn3D={(entity) => {
-                      setSelectedGraphEntityId(entity.id);
+                      onSelectGraphEntity?.(entity.id);
                       onDispatchSceneCommand({
                         type: 'focus_object',
                         targetId: entity.id,
+                      });
+                    }}
+                    onInspect3DComponent={(componentId) => {
+                      if (activePresentation.availableViews.includes('explainer')) {
+                        onSelectView('explainer');
+                      } else if (activePresentation.availableViews.includes('diagram')) {
+                        onSelectView('diagram');
+                      } else if (activePresentation.availableViews.includes('overview')) {
+                        onSelectView('overview');
+                      }
+                      onDispatchSceneCommand({
+                        type: 'focus_object',
+                        targetId: componentId,
                       });
                     }}
                     onIsolateIn3D={(entityId) =>

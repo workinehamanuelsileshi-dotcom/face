@@ -43,6 +43,8 @@ export default function App() {
 
   const {
     faceState,
+    expressionBlend,
+    setExpressionBlend,
     acknowledgmentNonce,
     statusLabel,
     errorMessage,
@@ -108,6 +110,7 @@ export default function App() {
     autoListen: settings.autoListen,
     isVoiceActive,
     reducedMotion,
+    onExpressionChange: setExpressionBlend,
     sendEvent,
     clearError,
     speakText,
@@ -339,6 +342,7 @@ export default function App() {
         mode={adaptive.mode}
         theme={theme}
         faceState={faceState}
+        expressionBlend={expressionBlend}
         statusLabel={statusLabel}
         speechAmplitude={speechAmplitude}
         isSpeaking={isSpeaking}
@@ -387,6 +391,11 @@ export default function App() {
         simulationValues={adaptive.simulationValues}
         onSimulationParamChange={adaptive.setSimulationParam}
         onResetSimulationParams={adaptive.resetSimulationParams}
+        isExploded={adaptive.isExploded}
+        isolatedObjectId={adaptive.isolatedObjectId}
+        hiddenObjectIds={adaptive.hiddenObjectIds}
+        selectedGraphEntityId={adaptive.selectedGraphEntityId}
+        onSelectGraphEntity={adaptive.setSelectedGraphEntityId}
         savedSpaces={adaptive.savedSpaces}
         isSavingSpace={adaptive.isSavingSpace}
         onSaveCurrentSpace={adaptive.saveCurrentSpace}
@@ -405,21 +414,39 @@ export default function App() {
         >
           {displayCaptionText && (
             <div className="flex items-start justify-between gap-3 px-4 py-2.5 rounded-2xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800">
-              <div className="flex items-start gap-2 min-w-0 flex-1">
-                {isCaptionError && (
-                  <AlertTriangle className="w-3.5 h-3.5 text-[#111111] dark:text-zinc-200 shrink-0 mt-0.5" />
-                )}
-                <p
-                  className={`text-xs leading-relaxed select-text ${
-                    interimTranscript
-                      ? 'text-[#647F9B] dark:text-[#7894B2]'
-                      : isCaptionError
-                      ? 'text-[#111111] dark:text-zinc-200'
-                      : 'text-[#4A4A4F] dark:text-zinc-300'
-                  }`}
-                >
-                  {displayCaptionText}
-                </p>
+              <div className="flex flex-col gap-2 min-w-0 flex-1">
+                <div className="flex items-start gap-2 min-w-0">
+                  {isCaptionError && (
+                    <AlertTriangle className="w-3.5 h-3.5 text-[#111111] dark:text-zinc-200 shrink-0 mt-0.5" />
+                  )}
+                  <p
+                    className={`text-xs leading-relaxed select-text ${
+                      interimTranscript
+                        ? 'text-[#647F9B] dark:text-[#7894B2]'
+                        : isCaptionError
+                        ? 'text-[#111111] dark:text-zinc-200'
+                        : 'text-[#4A4A4F] dark:text-zinc-300'
+                    }`}
+                  >
+                    {displayCaptionText}
+                  </p>
+                </div>
+                {!interimTranscript &&
+                  adaptive.clarificationState &&
+                  adaptive.clarificationState.options.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {adaptive.clarificationState.options.map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => adaptive.resolveClarificationOption(option)}
+                          className="px-2.5 py-1 rounded-lg bg-[#F7F9FC] dark:bg-[#0F213B] border border-[#2563EB]/30 dark:border-[#22D3EE]/35 text-[11px] font-medium text-[#111111] dark:text-slate-100 hover:bg-[#EAEAEA] dark:hover:bg-[#173055] transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {option}
+                        </button>
+                      ))}
+                    </div>
+                  )}
               </div>
               {!interimTranscript && (
                 <button

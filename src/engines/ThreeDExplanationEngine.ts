@@ -53,6 +53,7 @@ export class ThreeDExplanationEngine {
   private currentYaw = 0;
   private currentPitch = 0;
   private explodeFactor = 0;
+  private wasExploding = false;
   private tmpPhaseAngle = 0;
 
   constructor(shared: SharedPbrPalette) {
@@ -1281,12 +1282,16 @@ export class ThreeDExplanationEngine {
       const isIsolatedOut = Boolean(isolatedPartId && isolatedPartId !== p.id && this.parts.some((x) => x.id === isolatedPartId));
       p.group.visible = !isHidden && !isIsolatedOut;
 
-      if (this.explodeFactor > 0.01 && this.currentTemplate !== 'pendulum_mechanics') {
-        p.group.position.set(
-          p.basePos.x + p.explodeOffset.x * this.explodeFactor,
-          p.basePos.y + p.explodeOffset.y * this.explodeFactor,
-          p.basePos.z + p.explodeOffset.z * this.explodeFactor
-        );
+      if (this.currentTemplate !== 'pendulum_mechanics') {
+        if (this.explodeFactor > 0.002) {
+          p.group.position.set(
+            p.basePos.x + p.explodeOffset.x * this.explodeFactor,
+            p.basePos.y + p.explodeOffset.y * this.explodeFactor,
+            p.basePos.z + p.explodeOffset.z * this.explodeFactor
+          );
+        } else if (this.wasExploding && !exploded) {
+          p.group.position.copy(p.basePos);
+        }
       }
 
       const isStepHighlighted =
@@ -1299,6 +1304,7 @@ export class ThreeDExplanationEngine {
       const targetEm = isSelected ? 0.78 : isHovered ? 0.56 : p.baseEmissive;
       p.mat.emissiveIntensity = THREE.MathUtils.damp(p.mat.emissiveIntensity, targetEm, 10, dt);
     });
+    this.wasExploding = this.explodeFactor > 0.002 || exploded;
   }
 
   dispose(): void {

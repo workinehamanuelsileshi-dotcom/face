@@ -1,7 +1,10 @@
 import { useCallback, useState } from 'react';
 import {
   AttachmentPayload,
+  CompanionEmotion,
+  CompanionPersonalityContext,
   ExplanationDepth,
+  ExpressionBlend,
   IntentClassificationResult,
   Message,
   PresentationContextSnapshot,
@@ -15,6 +18,7 @@ export interface AssistantTurnResponse {
   presentation?: PresentationPayload | null;
   focusCardId?: string | null;
   targetView?: PresentationPayload['activeView'] | null;
+  companionCue?: ExpressionBlend;
   audioBase64?: string | null;
   modelUsed?: string;
 }
@@ -30,6 +34,7 @@ export function useRealWorldDataController() {
       voiceName: string;
       intent: IntentClassificationResult;
       presentationContext: PresentationContextSnapshot;
+      personalityContext?: CompanionPersonalityContext | null;
       attachment?: AttachmentPayload | null;
       explainerMode?: boolean;
       explanationDepth?: ExplanationDepth;
@@ -41,6 +46,7 @@ export function useRealWorldDataController() {
         voiceName,
         intent,
         presentationContext,
+        personalityContext,
         attachment,
         explainerMode,
         explanationDepth,
@@ -65,6 +71,7 @@ export function useRealWorldDataController() {
             voiceName,
             intentHint: intent,
             presentationContext,
+            personalityContext: personalityContext || null,
             attachment: attachment || null,
             explainerMode: Boolean(explainerMode),
             explanationDepth: explanationDepth || 'standard',
@@ -85,6 +92,11 @@ export function useRealWorldDataController() {
           setResearchNotice(data.presentation.dataStatus.notice);
         }
 
+        const primaryEmotion =
+          data.emotion && data.emotion !== 'idle'
+            ? (data.emotion as CompanionEmotion)
+            : 'happy';
+
         return {
           response: data.response,
           mode: data.mode === 'intelligence' ? 'intelligence' : 'companion',
@@ -92,6 +104,12 @@ export function useRealWorldDataController() {
           presentation: data.presentation || null,
           focusCardId: data.focusCardId || null,
           targetView: data.targetView || null,
+          companionCue: {
+            primary: primaryEmotion,
+            secondary: data.secondaryEmotion || null,
+            deliveryTone: data.deliveryTone || 'warm',
+            intensity: 0.92,
+          },
           audioBase64: data.audioBase64 || null,
           modelUsed: data.modelUsed,
         };

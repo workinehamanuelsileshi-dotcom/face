@@ -26,9 +26,9 @@ export class ResponseLatencyController {
   }
 
   static getTimeoutMs(tier: LatencyTier): number {
-    if (tier === 'fast-companion') return 16000;
-    if (tier === 'contextual-followup') return 22000;
-    return 32000;
+    if (tier === 'fast-companion') return 20000;
+    if (tier === 'contextual-followup') return 36000;
+    return 46000;
   }
 
   static getCachedPresentation(query: string): {

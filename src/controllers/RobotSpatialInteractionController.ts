@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   CommunicationState,
+  ExpressionBlend,
   PresentationFocusTarget,
   PresentationMode,
   ResearchPhase,
@@ -15,6 +16,7 @@ export interface RobotSpatialInput {
   mode: PresentationMode;
   researchPhase: ResearchPhase;
   faceState: CommunicationState;
+  expressionBlend?: ExpressionBlend;
   isSpeaking: boolean;
   presenterPosture: 'neutral' | 'presenting' | 'listening' | 'paused';
   focus: PresentationFocusTarget;
@@ -109,6 +111,7 @@ export class RobotSpatialInteractionController {
       mode,
       researchPhase,
       faceState,
+      expressionBlend,
       isSpeaking,
       focus,
       envelope,
@@ -122,22 +125,41 @@ export class RobotSpatialInteractionController {
     const breathLift = breathPhase * 0.0042;
     const restSway = reducedMotion ? 0 : Math.sin(elapsed * 1.05) * 0.012;
 
-    let leftShoulderX = -0.02 + restSway;
-    let leftShoulderZ = 0.16 + breathPhase * 0.008;
-    let leftElbowX = -0.17;
+    const exprEmotion = expressionBlend?.primary || 'neutral';
+    const isCompanion = mode === 'companion' && researchPhase === 'idle';
+    const excitedLift =
+      isCompanion && (exprEmotion === 'excited' || exprEmotion === 'amused') && !reducedMotion
+        ? 0.018
+        : 0;
+    const curiousLean =
+      isCompanion && (exprEmotion === 'curious' || exprEmotion === 'confused')
+        ? 0.022
+        : 0;
+    const surpriseBack =
+      isCompanion && exprEmotion === 'surprised'
+        ? -0.028
+        : 0;
+    const chucklePulse =
+      isCompanion && exprEmotion === 'amused' && isSpeaking && !reducedMotion
+        ? Math.sin(elapsed * 7.2) * 0.003
+        : 0;
+
+    let leftShoulderX = -0.02 + restSway - excitedLift;
+    let leftShoulderZ = 0.16 + breathPhase * 0.008 + excitedLift * 0.5;
+    let leftElbowX = -0.17 - excitedLift * 1.4;
     let leftWristX = -0.04;
     let leftWristY = 0.05;
     let leftWristZ = 0.06;
 
-    let rightShoulderX = -0.02 - restSway;
-    let rightShoulderZ = -0.16 - breathPhase * 0.008;
-    let rightElbowX = -0.17;
+    let rightShoulderX = -0.02 - restSway - excitedLift;
+    let rightShoulderZ = -0.16 - breathPhase * 0.008 - excitedLift * 0.5;
+    let rightElbowX = -0.17 - excitedLift * 1.4;
     let rightWristX = -0.04;
     let rightWristY = -0.05;
     let rightWristZ = -0.06;
 
-    let torsoYaw = 0;
-    let torsoPitch = 0;
+    let torsoYaw = exprEmotion === 'curious' && isCompanion ? 0.028 : 0;
+    let torsoPitch = curiousLean + surpriseBack;
     let activeHandSide: 'left' | 'right' | 'both' | 'none' = 'none';
 
     if (primitive === 'greeting_wave') {
@@ -324,7 +346,7 @@ export class RobotSpatialInteractionController {
 
     rig.torsoGroup.position.y = THREE.MathUtils.damp(
       rig.torsoGroup.position.y,
-      breathLift,
+      breathLift + chucklePulse,
       dampLambda,
       dt
     );

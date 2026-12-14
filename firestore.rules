@@ -71,6 +71,33 @@ service cloud.firestore {
         && data.userId == request.auth.uid;
     }
 
+    function isValidSpatialSceneState(s) {
+      return s is map
+        && s.keys().size() <= 14
+        && s.keys().hasOnly([
+          'selectedCardId',
+          'selected3DObjectId',
+          'selected3DObjectKind',
+          'selected3DObjectLabel',
+          'selectedGraphEntityId',
+          'exploded',
+          'isolatedObjectId',
+          'hiddenObjectIds',
+          'explanationDepth',
+          'explainerModeEnabled',
+          'cameraPreset'
+        ])
+        && (!('selectedCardId' in s) || (s.selectedCardId is string && s.selectedCardId.size() <= 120))
+        && (!('selected3DObjectId' in s) || (s.selected3DObjectId is string && s.selected3DObjectId.size() <= 120))
+        && (!('selected3DObjectLabel' in s) || (s.selected3DObjectLabel is string && s.selected3DObjectLabel.size() <= 140))
+        && (!('selectedGraphEntityId' in s) || (s.selectedGraphEntityId is string && s.selectedGraphEntityId.size() <= 120))
+        && (!('exploded' in s) || s.exploded is bool)
+        && (!('isolatedObjectId' in s) || (s.isolatedObjectId is string && s.isolatedObjectId.size() <= 120))
+        && (!('hiddenObjectIds' in s) || (s.hiddenObjectIds is list && s.hiddenObjectIds.size() <= 16))
+        && (!('explanationDepth' in s) || s.explanationDepth in ['quick', 'standard', 'deep'])
+        && (!('explainerModeEnabled' in s) || s.explainerModeEnabled is bool);
+    }
+
     function isValidSpatialSpace(data) {
       return data is map
         && data.keys().hasAll([
@@ -92,6 +119,7 @@ service cloud.firestore {
           'presentation',
           'simulationValues',
           'conversationExcerpt',
+          'sceneState',
           'createdAt',
           'updatedAt'
         ])
@@ -118,6 +146,7 @@ service cloud.firestore {
         && data.presentation.title.size() <= 200
         && (!('simulationValues' in data) || (data.simulationValues is map && data.simulationValues.keys().size() <= 16))
         && (!('conversationExcerpt' in data) || (data.conversationExcerpt is list && data.conversationExcerpt.size() <= 10 && (data.conversationExcerpt.size() == 0 || data.conversationExcerpt[0] is map)))
+        && (!('sceneState' in data) || isValidSpatialSceneState(data.sceneState))
         && data.createdAt is number
         && data.updatedAt is number
         && data.updatedAt >= data.createdAt;
@@ -214,7 +243,7 @@ service cloud.firestore {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(spaceId);
         allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
         allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId) && isValidSpatialSpace(incoming());
-        allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId) && isValidSpatialSpace(incoming()) && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'summary', 'activeView', 'presentation', 'simulationValues', 'conversationExcerpt', 'updatedAt']);
+        allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId) && isValidSpatialSpace(incoming()) && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'summary', 'activeView', 'presentation', 'simulationValues', 'conversationExcerpt', 'sceneState', 'updatedAt']);
         allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && isValidId(spaceId);
       }
     }

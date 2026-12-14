@@ -38,6 +38,50 @@ export interface Settings {
   voiceOutputEnabled: boolean;
 }
 
+export type CompanionEmotion =
+  | 'neutral'
+  | 'happy'
+  | 'amused'
+  | 'surprised'
+  | 'curious'
+  | 'thinking'
+  | 'confused'
+  | 'concerned'
+  | 'excited'
+  | 'focused'
+  | 'listening'
+  | 'speaking';
+
+export type CompanionDeliveryTone =
+  | 'warm'
+  | 'playful'
+  | 'curious'
+  | 'amused'
+  | 'excited'
+  | 'surprised'
+  | 'thoughtful'
+  | 'concerned'
+  | 'focused'
+  | 'casual'
+  | 'witty';
+
+export interface ExpressionBlend {
+  primary: CompanionEmotion;
+  secondary?: CompanionEmotion | null;
+  secondaryWeight?: number; // 0..0.5
+  intensity?: number;       // 0.35..1.15
+  deliveryTone?: CompanionDeliveryTone;
+}
+
+export interface CompanionPersonalityContext {
+  userMoodHint: 'playful' | 'serious' | 'excited' | 'confused' | 'curious' | 'neutral';
+  humorAppropriate: boolean;
+  recentOpeners: string[];
+  recentJokeIds: string[];
+  recentTopics: string[];
+  turnCount: number;
+}
+
 // ============================================================================
 // Adaptive Interaction, 3D Robot & Spatial Presentation Types
 // ============================================================================
@@ -397,6 +441,20 @@ export interface PresentationPayload {
   savedSpaceId?: string;
 }
 
+export interface SavedSpatialSceneState {
+  selectedCardId?: string | null;
+  selected3DObjectId?: string | null;
+  selected3DObjectKind?: SpatialObjectKind | null;
+  selected3DObjectLabel?: string | null;
+  selectedGraphEntityId?: string | null;
+  exploded?: boolean;
+  isolatedObjectId?: string | null;
+  hiddenObjectIds?: string[];
+  explanationDepth?: ExplanationDepth;
+  explainerModeEnabled?: boolean;
+  cameraPreset?: CameraShotPreset;
+}
+
 export interface SavedSpatialSpace {
   id: string;
   userId: string;
@@ -406,6 +464,7 @@ export interface SavedSpatialSpace {
   presentation: PresentationPayload;
   activeView: PresentationViewType;
   simulationValues?: Record<string, number>;
+  sceneState?: SavedSpatialSceneState;
   conversationExcerpt?: Array<{ role: 'user' | 'assistant'; content: string }>;
   createdAt: number;
   updatedAt: number;
@@ -564,6 +623,7 @@ export interface SpatialSelectionInfo {
   detail?: string;
   metricValue?: string;
   parentObjectId?: string;
+  associatedComponentId?: string;
   compareTargetId?: string | null;
   worldPosition?: [number, number, number];
 }
@@ -583,6 +643,7 @@ export interface SpatialSceneCommand {
     | 'show_whole_system'
     | 'focus_relationship'
     | 'set_simulation_param'
+    | 'restore_scene_state'
     | 'reset_view';
   targetId?: string;
   secondaryTargetId?: string;
@@ -590,6 +651,7 @@ export interface SpatialSceneCommand {
   deltaPitch?: number;
   simulationParamId?: string;
   simulationParamValue?: number;
+  sceneState?: SavedSpatialSceneState;
 }
 
 

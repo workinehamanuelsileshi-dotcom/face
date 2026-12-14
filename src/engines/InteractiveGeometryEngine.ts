@@ -382,6 +382,7 @@ export class InteractiveChart3DAssembly {
   private materials: THREE.Material[] = [];
 
   private lastChartSignature = '';
+  private lastHeaderKey = '';
   private targetScale = 0;
   private reveal = 0;
   private userYaw = 0;
@@ -457,6 +458,7 @@ export class InteractiveChart3DAssembly {
     }
     this.bars = [];
     this.interactiveMeshes.length = 0;
+    this.lastHeaderKey = '';
   }
 
   private drawHeaderTexture(
@@ -464,6 +466,12 @@ export class InteractiveChart3DAssembly {
     selectedId: string | null,
     hoveredId: string | null
   ): void {
+    const activeBar =
+      this.bars.find((b) => b.id === (hoveredId || selectedId)) || this.bars[0];
+    const headerKey = `${chart.id}|${chart.title}|${activeBar?.id || ''}|${activeBar?.formattedValue || ''}`;
+    if (headerKey === this.lastHeaderKey) return;
+    this.lastHeaderKey = headerKey;
+
     const { headerCtx: ctx, headerCanvas: c } = this;
     ctx.clearRect(0, 0, c.width, c.height);
 
@@ -474,9 +482,6 @@ export class InteractiveChart3DAssembly {
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
     ctx.lineWidth = 2;
     ctx.stroke();
-
-    const activeBar =
-      this.bars.find((b) => b.id === (hoveredId || selectedId)) || this.bars[0];
 
     ctx.fillStyle = SPATIAL_PALETTE.cyanBright;
     ctx.font = '600 18px Plus Jakarta Sans, system-ui, sans-serif';
@@ -1008,6 +1013,7 @@ interface GraphNode3DEntry {
   label: string;
   category: string;
   description: string;
+  associatedObjectId?: string;
   group: THREE.Group;
   coreMat: THREE.MeshPhysicalMaterial;
   collarMat: THREE.MeshStandardMaterial;
@@ -1142,9 +1148,9 @@ export class InteractiveKnowledgeGraph3DAssembly {
     this.group.rotation.y = THREE.MathUtils.damp(this.group.rotation.y, this.userYaw, 8, dt);
     this.group.rotation.x = THREE.MathUtils.damp(this.group.rotation.x, this.userPitch, 8, dt);
 
-    const sig = `${entities.map((e) => `${e.id}:${e.name}`).join('|')}__${relations
-      .map((r) => `${r.fromId}->${r.toId}`)
-      .join(',')}`;
+    const sig = `${entities
+      .map((e) => `${e.id}:${e.name}:${e.associatedObjectId || ''}`)
+      .join('|')}__${relations.map((r) => `${r.fromId}->${r.toId}`).join(',')}`;
 
     if (sig !== this.lastSig) {
       this.lastSig = sig;
@@ -1215,6 +1221,9 @@ export class InteractiveKnowledgeGraph3DAssembly {
           subtitle: entity.category,
           detail: entity.description,
           parentObjectId: 'knowledge_graph_3d',
+          ...(entity.associatedObjectId
+            ? { associatedComponentId: entity.associatedObjectId }
+            : {}),
         };
         colliderMesh.userData.spatialSelection = selection;
         colliderMesh.userData.rotatableObjectId = 'knowledge_graph_3d';
@@ -1228,6 +1237,7 @@ export class InteractiveKnowledgeGraph3DAssembly {
           label: entity.name,
           category: entity.category,
           description: entity.description,
+          associatedObjectId: entity.associatedObjectId,
           group: nodeGroup,
           coreMat,
           collarMat,
@@ -1363,6 +1373,7 @@ export class InteractiveKnowledgeGraph3DAssembly {
         subtitle: n.category,
         detail: n.description,
         parentObjectId: 'knowledge_graph_3d',
+        ...(n.associatedObjectId ? { associatedComponentId: n.associatedObjectId } : {}),
       }));
   }
 
