@@ -10,7 +10,12 @@ interface UseVoicePresentationOptions {
   isVoiceActive: boolean;
   speakText: (
     text: string,
-    options?: { preloadedAudioBase64?: string | null; onEnded?: () => void }
+    options?: {
+      preloadedAudioBase64?: string | null;
+      onEnded?: () => void;
+      emotion?: import('../types').CompanionEmotion;
+      tone?: import('../types').CompanionDeliveryTone;
+    }
   ) => Promise<void>;
   stopSpeaking: (fromInterrupt?: boolean) => void;
   startListening: () => void;
@@ -46,7 +51,9 @@ export function useVoicePresentationController({
     async (
       text: string,
       preloadedAudioBase64?: string | null,
-      onEndedCallback?: () => void
+      onEndedCallback?: () => void,
+      emotion: import('../types').CompanionEmotion = 'focused',
+      tone: import('../types').CompanionDeliveryTone = 'explaining'
     ) => {
       if (!voiceOutputEnabledRef.current || !text.trim()) {
         onEndedCallback?.();
@@ -54,6 +61,8 @@ export function useVoicePresentationController({
       }
       await speakText(text, {
         preloadedAudioBase64,
+        emotion,
+        tone,
         onEnded: () => {
           onEndedCallback?.();
           if (isVoiceActiveRef.current && autoListenRef.current) {
@@ -69,7 +78,10 @@ export function useVoicePresentationController({
     async (presentation: PresentationPayload) => {
       if (!voiceOutputEnabledRef.current || !presentation.summary) return;
       setIsPausedForReading(false);
-      await speakText(presentation.summary);
+      await speakText(presentation.summary, {
+        emotion: 'focused',
+        tone: 'explaining',
+      });
     },
     [setIsPausedForReading, speakText]
   );

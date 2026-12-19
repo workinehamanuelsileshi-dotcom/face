@@ -22,8 +22,16 @@ export class AdaptivePresentationModeController {
     currentMode: PresentationMode;
     researchPhase: ResearchPhase;
     intent?: IntentClassificationResult;
+    autoModeSwitch?: boolean;
+    autoVisualExplain?: boolean;
   }): AdaptivePresentationResolution {
-    const { currentMode, researchPhase, intent } = params;
+    const {
+      currentMode,
+      researchPhase,
+      intent,
+      autoModeSwitch = true,
+      autoVisualExplain = true,
+    } = params;
 
     if (intent) {
       const dismissCommands: AdaptiveCommandType[] = ['dismiss_presentation'];
@@ -36,14 +44,30 @@ export class AdaptivePresentationModeController {
         };
       }
 
-      if (
-        intent.recommendedMode === 'intelligence' ||
-        intent.requiresRealWorldResearch
-      ) {
+      const wantsIntelligence =
+        intent.recommendedMode === 'intelligence' || intent.requiresRealWorldResearch;
+
+      if (wantsIntelligence) {
+        const allowAutoExpand =
+          autoModeSwitch &&
+          (autoVisualExplain ||
+            intent.requiresRealWorldResearch ||
+            intent.commandType === 'switch_view' ||
+            intent.commandType === 'show_sources');
+
+        if (allowAutoExpand || currentMode === 'intelligence') {
+          return {
+            targetMode: 'intelligence',
+            shouldShowLaboratory: true,
+            shouldRunResearchSequence: true,
+            shouldReturnToCloseUp: false,
+          };
+        }
+
         return {
-          targetMode: 'intelligence',
-          shouldShowLaboratory: true,
-          shouldRunResearchSequence: true,
+          targetMode: currentMode,
+          shouldShowLaboratory: false,
+          shouldRunResearchSequence: false,
           shouldReturnToCloseUp: false,
         };
       }

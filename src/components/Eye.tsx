@@ -36,28 +36,25 @@ export const Eye: React.FC<EyeProps> = ({
   const isUnderstanding = state === 'understanding';
   const isSpeaking = state === 'speaking';
 
-  // Preserve exact classic circular Face oval eye proportions
-  const baseRx = 29;
-  const baseRy = 42;
+  // Circular glossy eye proportions matching Signature Face
+  const baseRx = 34;
+  const baseRy = 35;
 
   let stateRxFactor = 1;
   let stateRyFactor = 1;
 
   if (isListening) {
-    // Slightly more open and attentive
     stateRxFactor = 1.03;
-    stateRyFactor = 1.05;
+    stateRyFactor = 1.04;
   } else if (isThinking) {
-    // Subtly narrowed thoughtful concentration
     stateRxFactor = 0.99;
-    stateRyFactor = 0.94;
+    stateRyFactor = 0.95;
   } else if (isUnderstanding) {
-    // Gentle receptive soften
     stateRxFactor = 1.01;
-    stateRyFactor = 0.97;
+    stateRyFactor = 0.98;
   } else if (isSpeaking) {
     stateRxFactor = 1.01;
-    stateRyFactor = 1.02;
+    stateRyFactor = 1.01;
   }
 
   const proximityLift =
@@ -66,8 +63,8 @@ export const Eye: React.FC<EyeProps> = ({
   const rx = baseRx * stateRxFactor * proximityLift;
   const ry = baseRy * stateRyFactor * proximityLift;
 
-  const cx = side === 'left' ? 136 : 264;
-  const cy = 175;
+  const cx = side === 'left' ? 140 : 260;
+  const cy = 186;
 
   // Clamped subtle pupil motion cleanly inside eye contour
   const maxOffsetX = rx * 0.4 * gazeRangeScale;
@@ -136,20 +133,24 @@ export const Eye: React.FC<EyeProps> = ({
                 : `transform ${gazeTransitionMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
             }}
           >
-            <circle
-              cx={cx}
-              cy={cy}
-              r={pupilRadius}
+            <rect
+              x={cx - pupilRadius * 2.1}
+              y={cy - pupilRadius * 2.15}
+              width={pupilRadius * 1.45}
+              height={pupilRadius * 2.15}
+              rx={2.4}
               fill={pupilHighlightColor}
-              opacity={0.92}
+              opacity={0.9}
             />
-            <circle
+            <rect
               data-face-part={`${side}-highlight`}
-              cx={cx - pupilRadius * 0.95}
-              cy={cy - pupilRadius * 0.95}
-              r={highlightRadius}
+              x={cx + pupilRadius * 0.72}
+              y={cy - pupilRadius * 2.0}
+              width={highlightRadius * 2.6}
+              height={highlightRadius * 3.8}
+              rx={2.0}
               fill={pupilHighlightColor}
-              opacity={0.44 + (state === 'idle' ? proximity * 0.14 : 0.06)}
+              opacity={0.54 + (state === 'idle' ? proximity * 0.1 : 0.04)}
             />
           </g>
         )}

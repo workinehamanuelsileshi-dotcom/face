@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CommunicationState, PresentationMode } from '../types';
+import { BodyGestureId } from './BodyGestureLibrary';
 import { PresentationCue, RobotBehaviorContext } from './PresentationAwarenessController';
 
 export interface GestureEnvelope {
@@ -8,6 +9,9 @@ export interface GestureEnvelope {
   activeSide: 'left' | 'right' | 'center';
   style: PresentationCue['gestureStyle'];
   behaviorContext: RobotBehaviorContext;
+  cueNonce?: number;
+  recommendedGesture?: BodyGestureId | null;
+  isSpeechPaused?: boolean;
 }
 
 export interface SpeechGestureInput {
@@ -15,6 +19,7 @@ export interface SpeechGestureInput {
   mode: PresentationMode;
   faceState: CommunicationState;
   isSpeaking: boolean;
+  isPausedForReading?: boolean;
   speechAmplitude: number;
   presenterPosture: 'neutral' | 'presenting' | 'listening' | 'paused';
   cue: PresentationCue;
@@ -22,9 +27,9 @@ export interface SpeechGestureInput {
 }
 
 /**
- * Synchronizes presenter gesture beats with meaningful spoken transitions and
- * visual focus shifts, decaying back to a natural neutral pose between beats
- * instead of looping mechanically.
+ * Synchronizes presenter gesture beats with meaningful spoken transitions,
+ * holds/softens gracefully during natural speech pauses, and decays smoothly
+ * back to neutral instead of looping mechanically.
  */
 export class SpeechGestureSynchronizer {
   private lastCueNonce = -1;
@@ -33,6 +38,7 @@ export class SpeechGestureSynchronizer {
   private currentIntensity = 0;
   private currentHold = 0;
   private wasSpeaking = false;
+  private lowAmpPauseTimer = 0;
 
   update(input: SpeechGestureInput): GestureEnvelope {
     const {
@@ -40,6 +46,7 @@ export class SpeechGestureSynchronizer {
       mode,
       faceState,
       isSpeaking,
+      isPausedForReading = false,
       speechAmplitude,
       presenterPosture,
       cue,
@@ -53,6 +60,7 @@ export class SpeechGestureSynchronizer {
       presenterPosture === 'listening'
     ) {
       this.beatTimer = 0;
+      this.lowAmpPauseTimer = 0;
       this.wasSpeaking = isSpeaking;
       this.currentIntensity = THREE.MathUtils.damp(this.currentIntensity, 0, 14, dt);
       this.currentHold = THREE.MathUtils.damp(this.currentHold, 0, 14, dt);
@@ -62,13 +70,25 @@ export class SpeechGestureSynchronizer {
         activeSide: 'center',
         style: 'neutral',
         behaviorContext: 'listening',
+        cueNonce: cue.cueNonce,
+        recommendedGesture: 'listen_attentive',
+        isSpeechPaused: false,
       };
     }
+
+    // Track natural intra-speech vocal pauses so gestures hold gently instead of pumping or resetting
+    if (isSpeaking && speechAmplitude < 0.045) {
+      this.lowAmpPauseTimer += dt;
+    } else {
+      this.lowAmpPauseTimer = 0;
+    }
+    const isSpeechPaused =
+      isPausedForReading || (isSpeaking && this.lowAmpPauseTimer > 0.24);
 
     const allowCompanionCue =
       mode === 'companion' &&
       isSpeaking &&
-      (cue.gestureStyle === 'greeting' || cue.gestureStyle === 'emphasize');
+      (cue.gestureStyle !== 'neutral' || Boolean(cue.recommendedGesture));
 
     if (mode !== 'intelligence' && !allowCompanionCue) {
       this.beatTimer = 0;
@@ -81,10 +101,12 @@ export class SpeechGestureSynchronizer {
         activeSide: 'center',
         style: cue.gestureStyle === 'thinking' ? 'thinking' : 'neutral',
         behaviorContext: cue.behaviorContext,
+        cueNonce: cue.cueNonce,
+        recommendedGesture: cue.recommendedGesture,
+        isSpeechPaused,
       };
     }
 
-    // Trigger a single composed gesture beat when speech starts or a new semantic cue fires
     const startedSpeaking = isSpeaking && !this.wasSpeaking;
     this.wasSpeaking = isSpeaking;
 
@@ -95,23 +117,25 @@ export class SpeechGestureSynchronizer {
     ) {
       this.lastCueNonce = cue.cueNonce;
       this.beatDuration =
-        cue.gestureStyle === 'emphasize'
+        cue.recommendedGesture === 'compare_alternating'
+          ? 2.8
+          : cue.gestureStyle === 'emphasize'
           ? 1.9
           : cue.gestureStyle === 'compare_split'
-          ? 1.8
+          ? 2.1
           : cue.gestureStyle === 'greeting'
-          ? 1.45
-          : 1.6;
+          ? 1.85
+          : 1.65;
       this.beatTimer = this.beatDuration;
     }
 
     let targetBeat = 0;
     let targetHold = 0;
     if (this.beatTimer > 0) {
-      this.beatTimer = Math.max(0, this.beatTimer - dt);
+      const stepDt = isSpeechPaused ? dt * 0.15 : dt;
+      this.beatTimer = Math.max(0, this.beatTimer - stepDt);
       const progress = 1 - this.beatTimer / this.beatDuration;
       if (cue.emphasisDetected || cue.gestureStyle === 'emphasize') {
-        // Quick rise -> composed hold plateau during key insight -> smooth release
         const shape =
           progress < 0.25
             ? Math.sin((progress / 0.25) * (Math.PI / 2))
@@ -121,13 +145,14 @@ export class SpeechGestureSynchronizer {
         targetBeat = shape * (0.74 + speechAmplitude * 0.26);
         targetHold = shape;
       } else {
-        // Smooth bell curve: crisp lift in first 30%, graceful settle back to rest
         targetBeat =
           Math.sin(Math.pow(progress, 0.72) * Math.PI) * (0.68 + speechAmplitude * 0.32);
       }
+      if (isSpeechPaused) {
+        targetBeat *= 0.85;
+      }
     } else if (isSpeaking && !reducedMotion && mode === 'intelligence') {
-      // Gentle poised open stance while speaking after the main gesture settles
-      targetBeat = 0.16 + speechAmplitude * 0.12;
+      targetBeat = isSpeechPaused ? 0.1 : 0.16 + speechAmplitude * 0.12;
     }
 
     this.currentIntensity = THREE.MathUtils.damp(
@@ -149,6 +174,9 @@ export class SpeechGestureSynchronizer {
       activeSide: cue.side,
       style: cue.gestureStyle,
       behaviorContext: cue.behaviorContext,
+      cueNonce: cue.cueNonce,
+      recommendedGesture: cue.recommendedGesture,
+      isSpeechPaused,
     };
   }
 }

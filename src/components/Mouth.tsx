@@ -20,30 +20,30 @@ export const Mouth: React.FC<MouthProps> = ({
 
   const getMouthPath = () => {
     if (state === 'speaking') {
-      const widthShapes = [21, 17, 25, 16, 23];
+      const widthShapes = [19, 16, 21, 15, 20];
       const baseHalfW = widthShapes[speakingPhase % widthShapes.length];
-      const amp = Math.max(0.08, Math.min(1, mouthOpenness));
-      const halfW = baseHalfW + amp * 4.5;
-      const topY = 288 - amp * 2.5;
-      const bottomDepth = 299 + amp * 36;
-      const innerLidY = 292 + amp * 14;
+      const amp = Math.max(0.08, Math.min(0.85, mouthOpenness));
+      const halfW = baseHalfW + amp * 2.5;
+      const topY = 264 - amp * 1.5;
+      const bottomDepth = 272 + amp * 18;
+      const innerLidY = 268 + amp * 7;
       return `M ${200 - halfW} ${topY} Q 200 ${bottomDepth} ${200 + halfW} ${topY} Q 200 ${innerLidY} ${200 - halfW} ${topY}`;
     }
 
     if (state === 'listening') {
-      return 'M 174 291 Q 200 308 226 291';
+      return 'M 178 262 Q 200 282 222 262';
     }
 
     if (state === 'thinking') {
-      return 'M 177 294 Q 200 299 223 294';
+      return 'M 182 264 Q 200 274 218 264';
     }
 
     if (state === 'understanding') {
-      return 'M 168 289 Q 200 318 232 289';
+      return 'M 177 261 Q 200 283 223 261';
     }
 
-    // Idle: calm, composed neutral curve
-    return 'M 166 289 Q 200 315 234 289';
+    // Idle: tiny crisp curved signature smile matching Reference Image 1
+    return 'M 178 261 Q 200 282 222 261';
   };
 
   const isFilledShape = state === 'speaking';

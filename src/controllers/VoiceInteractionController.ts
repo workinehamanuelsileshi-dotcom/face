@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AIVoiceName,
+  CharacterProfileId,
+  CharacterVoiceConfig,
   CommunicationState,
   CompanionDeliveryTone,
   CompanionEmotion,
   ExpressionBlend,
   InteractionEventType,
 } from '../types';
+import {
+  resolveSpeakingContext,
+  resolveVoiceIdentity,
+} from '../profiles/CharacterProfile';
 
 export interface SpeechCueOptions {
   emotion?: CompanionEmotion;
@@ -18,6 +24,8 @@ export interface SpeechCueOptions {
 interface VoiceSettingsSnapshot {
   voiceSpeed: number;
   voiceVolume: number;
+  voiceExpressiveness?: number;
+  characterId?: CharacterProfileId;
   autoListen: boolean;
   aiVoiceName: AIVoiceName;
   voiceOutputEnabled: boolean;
@@ -39,7 +47,97 @@ interface QueuedSentenceItem {
   text: string;
   index: number;
   cue?: SpeechCueOptions;
-  audioPromise: Promise<string | null>;
+  audioPromise: Promise<string | null> | null;
+}
+
+/**
+ * Selects one deterministic browser SpeechSynthesisVoice matching the character's
+ * gender and identity hints so fallback audio never switches voices randomly.
+ */
+export function pickDeterministicBrowserVoice(
+  voices: SpeechSynthesisVoice[],
+  identity: CharacterVoiceConfig
+): SpeechSynthesisVoice | null {
+  if (!voices || voices.length === 0) return null;
+
+  const enVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('en'));
+  const pool = enVoices.length > 0 ? enVoices : voices;
+
+  let bestVoice: SpeechSynthesisVoice | null = null;
+  let bestScore = -Infinity;
+
+  for (const v of pool) {
+    const lower = `${v.name} ${v.voiceURI}`.toLowerCase();
+    let score = 0;
+
+    // Prioritize natural / local high-quality voices
+    if (v.lang.toLowerCase().startsWith('en-us')) score += 12;
+    else if (v.lang.toLowerCase().startsWith('en')) score += 6;
+    if (lower.includes('natural')) score += 18;
+    if (lower.includes('google')) score += 14;
+    if (lower.includes('neural')) score += 12;
+
+    // Strongly penalize opposite-gender voice hints
+    if (identity.avoidedGenderHints.some((hint) => lower.includes(hint))) {
+      score -= 1000;
+    }
+
+    // Rank matching character hints in order
+    for (let i = 0; i < identity.fallbackVoiceHints.length; i++) {
+      if (lower.includes(identity.fallbackVoiceHints[i])) {
+        score += 120 - i * 3;
+        break;
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestVoice = v;
+    }
+  }
+
+  return bestVoice;
+}
+
+/**
+ * Breaks overly long single sentences cleanly at natural clause pauses so neither
+ * Gemini TTS nor browser Web Speech stalls or truncates mid-thought.
+ */
+export function splitOversizedSpeechSegment(text: string, maxChars: number = 195): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const chunks: string[] = [];
+  let remaining = clean;
+
+  while (remaining.length > maxChars) {
+    const windowSlice = remaining.slice(0, maxChars);
+    let splitAt = -1;
+
+    // Prefer clause punctuation in the latter half of the window
+    const minIdx = Math.floor(maxChars * 0.42);
+    for (const sep of ['; ', ' — ', ' - ', ': ', ', ']) {
+      const idx = windowSlice.lastIndexOf(sep);
+      if (idx >= minIdx) {
+        splitAt = idx + sep.length;
+        break;
+      }
+    }
+
+    // Fallback to nearest word boundary
+    if (splitAt === -1) {
+      const spaceIdx = windowSlice.lastIndexOf(' ');
+      splitAt = spaceIdx > 20 ? spaceIdx + 1 : maxChars;
+    }
+
+    const head = remaining.slice(0, splitAt).trim();
+    if (head) chunks.push(head);
+    remaining = remaining.slice(splitAt).trim();
+  }
+
+  if (remaining) chunks.push(remaining);
+  return chunks;
 }
 
 /**
@@ -139,10 +237,10 @@ export function useVoiceInteractionController({
   const envelopeRafRef = useRef<number | null>(null);
   const lastStateRef = useRef<CommunicationState>('idle');
 
-  // Progressive sentence-level streaming TTS queue state
+  // Voice consistency & progressive sentence-level streaming TTS queue state
   const speechGenIdRef = useRef(0);
   const sentenceQueueRef = useRef<QueuedSentenceItem[]>([]);
-  const queueSentenceCounterRef = useRef(0);
+  const logicalSentenceCounterRef = useRef(0);
   const queueDrainingRef = useRef(false);
   const streamEndedRef = useRef(true);
   const streamOnEndedRef = useRef<(() => void) | undefined>(undefined);
@@ -151,6 +249,21 @@ export function useVoiceInteractionController({
   >(undefined);
   const ttsAbortControllersRef = useRef<Set<AbortController>>(new Set());
 
+  // Prevent Chromium GC / cancel races and preserve single voice identity
+  const activeUtterancesRef = useRef<Set<SpeechSynthesisUtterance>>(new Set());
+  const cachedBrowserVoiceRef = useRef<{
+    aiVoiceName: AIVoiceName;
+    voiceURI: string;
+    voice: SpeechSynthesisVoice;
+  } | null>(null);
+  const ttsCooldownUntilRef = useRef(0);
+  const streamLockedProviderRef = useRef<{ genId: number; provider: 'browser' | null }>({
+    genId: -1,
+    provider: null,
+  });
+  const lastSpeechCancelAtRef = useRef(0);
+  const lastReportedSentenceIdxRef = useRef(-1);
+
   const stopEnvelopeSync = useCallback(() => {
     if (envelopeRafRef.current !== null) {
       cancelAnimationFrame(envelopeRafRef.current);
@@ -158,6 +271,48 @@ export function useVoiceInteractionController({
     }
     setSpeechAmplitude(0);
   }, []);
+
+  // Resolve and cache one consistent browser voice whenever voice list loads or changes
+  const refreshCachedBrowserVoice = useCallback(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const identity = resolveVoiceIdentity(settingsRef.current.aiVoiceName);
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices || voices.length === 0) return;
+
+    // Keep previously locked voiceURI if still present for the same voice identity
+    if (
+      cachedBrowserVoiceRef.current &&
+      cachedBrowserVoiceRef.current.aiVoiceName === identity.voiceName
+    ) {
+      const stillPresent = voices.find(
+        (v) => v.voiceURI === cachedBrowserVoiceRef.current!.voiceURI
+      );
+      if (stillPresent) {
+        cachedBrowserVoiceRef.current.voice = stillPresent;
+        return;
+      }
+    }
+
+    const picked = pickDeterministicBrowserVoice(voices, identity);
+    if (picked) {
+      cachedBrowserVoiceRef.current = {
+        aiVoiceName: identity.voiceName,
+        voiceURI: picked.voiceURI,
+        voice: picked,
+      };
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshCachedBrowserVoice();
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const synth = window.speechSynthesis;
+    const onVoices = () => refreshCachedBrowserVoice();
+    synth.addEventListener?.('voiceschanged', onVoices);
+    return () => {
+      synth.removeEventListener?.('voiceschanged', onVoices);
+    };
+  }, [refreshCachedBrowserVoice, settings.aiVoiceName]);
 
   useEffect(() => {
     if (currentAudioRef.current) {
@@ -180,9 +335,15 @@ export function useVoiceInteractionController({
       speechGenIdRef.current++;
       abortAllPendingTts();
       stopEnvelopeSync();
+      activeUtterancesRef.current.clear();
       if (currentAudioRef.current) {
         try {
           currentAudioRef.current.pause();
+        } catch {}
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
         } catch {}
       }
       if (mediaStreamRef.current) {
@@ -195,13 +356,16 @@ export function useVoiceInteractionController({
     (fromInterrupt: boolean = false) => {
       speechGenIdRef.current++;
       sentenceQueueRef.current = [];
-      queueSentenceCounterRef.current = 0;
+      logicalSentenceCounterRef.current = 0;
+      lastReportedSentenceIdxRef.current = -1;
       queueDrainingRef.current = false;
       streamEndedRef.current = true;
       streamOnEndedRef.current = undefined;
       streamOnSentenceStartRef.current = undefined;
+      streamLockedProviderRef.current = { genId: -1, provider: null };
       abortAllPendingTts();
       stopEnvelopeSync();
+      activeUtterancesRef.current.clear();
 
       if (currentAudioRef.current) {
         try {
@@ -210,9 +374,12 @@ export function useVoiceInteractionController({
         } catch {}
         currentAudioRef.current = null;
       }
-      if ('speechSynthesis' in window) {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         try {
-          window.speechSynthesis.cancel();
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+            lastSpeechCancelAtRef.current = performance.now();
+          }
         } catch {}
       }
       isSpeakingRef.current = false;
@@ -226,105 +393,277 @@ export function useVoiceInteractionController({
 
   const fetchTtsWav = useCallback(
     async (text: string, genId: number, cue?: SpeechCueOptions): Promise<string | null> => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5200);
-      ttsAbortControllersRef.current.add(controller);
+      if (genId !== speechGenIdRef.current) return null;
 
-      try {
-        const ttsRes = await fetch('/api/assistant/speak', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            text,
-            voiceName: settingsRef.current.aiVoiceName || 'Kore',
-            emotion: cue?.emotion || 'happy',
-            tone: cue?.tone || 'warm',
-          }),
-        });
-        if (genId !== speechGenIdRef.current || !ttsRes.ok) return null;
-        const ttsData = await ttsRes.json();
-        return ttsData.audioBase64 || null;
-      } catch {
+      // If this generation already fell back to browser speech, stay consistent for all remaining chunks
+      if (
+        streamLockedProviderRef.current.genId === genId &&
+        streamLockedProviderRef.current.provider === 'browser'
+      ) {
         return null;
-      } finally {
-        clearTimeout(timeoutId);
-        ttsAbortControllersRef.current.delete(controller);
       }
+
+      if (Date.now() < ttsCooldownUntilRef.current) {
+        streamLockedProviderRef.current = { genId, provider: 'browser' };
+        return null;
+      }
+
+      const identity = resolveVoiceIdentity(settingsRef.current.aiVoiceName);
+
+      const attemptOnce = async (timeoutMs: number): Promise<string | null> => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        ttsAbortControllersRef.current.add(controller);
+        try {
+          const ttsRes = await fetch('/api/assistant/speak', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              text,
+              voiceName: identity.voiceName,
+              emotion: cue?.emotion || 'neutral',
+              tone: cue?.tone || 'casual',
+              expressiveness:
+                typeof settingsRef.current.voiceExpressiveness === 'number'
+                  ? settingsRef.current.voiceExpressiveness
+                  : 70,
+              characterId: settingsRef.current.characterId,
+            }),
+          });
+
+          if (genId !== speechGenIdRef.current) {
+            return null;
+          }
+
+          if (ttsRes.status === 429 || ttsRes.status === 503) {
+            let retryAfterMs = ttsRes.status === 429 ? 180_000 : 60_000;
+            try {
+              const errBody = await ttsRes.json();
+              if (typeof errBody?.retryAfterMs === 'number' && errBody.retryAfterMs > 0) {
+                retryAfterMs = errBody.retryAfterMs;
+              }
+            } catch {}
+            ttsCooldownUntilRef.current = Date.now() + retryAfterMs;
+            streamLockedProviderRef.current = { genId, provider: 'browser' };
+            return null;
+          }
+
+          if (!ttsRes.ok) {
+            return null;
+          }
+
+          const ttsData = await ttsRes.json();
+          if (ttsData?.audioBase64) {
+            return String(ttsData.audioBase64);
+          }
+          return null;
+        } catch (err: any) {
+          if (genId === speechGenIdRef.current) {
+            if (err?.name === 'AbortError') {
+              ttsCooldownUntilRef.current = Date.now() + 45_000;
+            }
+            streamLockedProviderRef.current = { genId, provider: 'browser' };
+          }
+          return null;
+        } finally {
+          clearTimeout(timeoutId);
+          ttsAbortControllersRef.current.delete(controller);
+        }
+      };
+
+      const audio = await attemptOnce(12_500);
+      if (audio) return audio;
+
+      // Lock remaining segments of this stream to consistent browser voice rather than switching mid-speech
+      if (genId === speechGenIdRef.current) {
+        streamLockedProviderRef.current = { genId, provider: 'browser' };
+      }
+      return null;
     },
     []
   );
 
   const playSingleSegment = useCallback(
-    async (text: string, base64Wav: string | null, genId: number): Promise<void> => {
+    async (
+      text: string,
+      base64Wav: string | null,
+      genId: number,
+      cue?: SpeechCueOptions
+    ): Promise<boolean> => {
       if (genId !== speechGenIdRef.current || !settingsRef.current.voiceOutputEnabled) {
-        return;
+        return false;
       }
 
+      const identity = resolveVoiceIdentity(settingsRef.current.aiVoiceName);
+      const speakingCtx = resolveSpeakingContext(cue?.emotion, cue?.tone);
+      const baseProsody = identity.modeProsody[speakingCtx] || identity.modeProsody.casual;
+      const exprNorm =
+        typeof settingsRef.current.voiceExpressiveness === 'number'
+          ? Math.max(0, Math.min(1, settingsRef.current.voiceExpressiveness / 100))
+          : 0.7;
+      const exprFactor = 0.2 + exprNorm * 1.15;
+      const prosody = {
+        rateMult: 1 + (baseProsody.rateMult - 1) * exprFactor,
+        pitchOffset: baseProsody.pitchOffset * exprFactor,
+      };
+
       const playBrowserSpeech = () =>
-        new Promise<void>((resolve) => {
-          if (genId !== speechGenIdRef.current || !('speechSynthesis' in window)) {
-            resolve();
+        new Promise<boolean>((resolve) => {
+          if (
+            genId !== speechGenIdRef.current ||
+            typeof window === 'undefined' ||
+            !('speechSynthesis' in window)
+          ) {
+            resolve(false);
             return;
           }
-          try {
-            window.speechSynthesis.cancel();
-            const utterance = new SpeechSynthesisUtterance(text);
-            utterance.rate = settingsRef.current.voiceSpeed;
-            utterance.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
-            utterance.pitch = 1.0;
 
-            const voices = window.speechSynthesis.getVoices();
-            const naturalVoice =
-              voices.find(
-                (v) =>
-                  v.lang.startsWith('en') &&
-                  (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Samantha'))
-              ) || voices.find((v) => v.lang.startsWith('en'));
-            if (naturalVoice) utterance.voice = naturalVoice;
+          const synth = window.speechSynthesis;
 
-            let decayTimer: ReturnType<typeof setTimeout> | null = null;
+          const startUtterance = () => {
+            if (genId !== speechGenIdRef.current) {
+              resolve(false);
+              return;
+            }
+            try {
+              refreshCachedBrowserVoice();
 
-            utterance.onstart = () => {
-              if (genId !== speechGenIdRef.current) return;
-              if (!isSpeakingRef.current) {
-                isSpeakingRef.current = true;
-                setIsSpeaking(true);
-                onStateEvent('AI_STARTS_RESPONSE');
-              }
-              setSpeechAmplitude(0.45);
-            };
+              const utterance = new SpeechSynthesisUtterance(text);
+              activeUtterancesRef.current.add(utterance);
 
-            utterance.onboundary = () => {
-              if (genId !== speechGenIdRef.current) return;
-              setSpeechAmplitude(0.45 + Math.random() * 0.45);
-              if (decayTimer) clearTimeout(decayTimer);
-              decayTimer = setTimeout(() => {
-                if (isSpeakingRef.current && genId === speechGenIdRef.current) {
-                  setSpeechAmplitude(0.18);
+              const targetRate =
+                (settingsRef.current.voiceSpeed || identity.baseRate) * prosody.rateMult;
+              utterance.rate = Math.max(0.65, Math.min(1.65, targetRate));
+              utterance.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
+              utterance.pitch = Math.max(
+                0.75,
+                Math.min(1.35, identity.basePitch + prosody.pitchOffset)
+              );
+
+              if (
+                cachedBrowserVoiceRef.current &&
+                cachedBrowserVoiceRef.current.aiVoiceName === identity.voiceName
+              ) {
+                utterance.voice = cachedBrowserVoiceRef.current.voice;
+              } else {
+                const fallback = pickDeterministicBrowserVoice(synth.getVoices(), identity);
+                if (fallback) {
+                  utterance.voice = fallback;
+                  cachedBrowserVoiceRef.current = {
+                    aiVoiceName: identity.voiceName,
+                    voiceURI: fallback.voiceURI,
+                    voice: fallback,
+                  };
                 }
-              }, 140);
-            };
+              }
 
-            utterance.onend = () => {
-              if (decayTimer) clearTimeout(decayTimer);
-              resolve();
-            };
-            utterance.onerror = () => {
-              if (decayTimer) clearTimeout(decayTimer);
-              resolve();
-            };
+              let settled = false;
+              let started = false;
+              let decayTimer: ReturnType<typeof setTimeout> | null = null;
+              let wordPulseTimer: ReturnType<typeof setInterval> | null = null;
+              let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
-            window.speechSynthesis.speak(utterance);
-          } catch {
-            resolve();
+              const wordCount = Math.max(1, text.split(/\s+/).length);
+              const estimatedDurationMs = Math.max(
+                7500,
+                Math.round((wordCount * 680) / Math.max(0.65, utterance.rate)) + 4500
+              );
+              const watchdogTimer = setTimeout(() => {
+                finish(started);
+              }, estimatedDurationMs);
+
+              const finish = (ok: boolean) => {
+                if (settled) return;
+                settled = true;
+                activeUtterancesRef.current.delete(utterance);
+                if (decayTimer) clearTimeout(decayTimer);
+                if (wordPulseTimer) clearInterval(wordPulseTimer);
+                if (keepAliveTimer) clearInterval(keepAliveTimer);
+                clearTimeout(watchdogTimer);
+                resolve(ok);
+              };
+
+              utterance.onstart = () => {
+                if (genId !== speechGenIdRef.current) {
+                  finish(false);
+                  return;
+                }
+                started = true;
+                if (!isSpeakingRef.current) {
+                  isSpeakingRef.current = true;
+                  setIsSpeaking(true);
+                  onStateEvent('AI_STARTS_RESPONSE');
+                }
+                setSpeechAmplitude(0.46);
+
+                // Smooth fallback syllable envelope between onboundary events
+                wordPulseTimer = setInterval(() => {
+                  if (genId !== speechGenIdRef.current || !isSpeakingRef.current) return;
+                  setSpeechAmplitude((prev) =>
+                    prev > 0.35 ? 0.24 + Math.random() * 0.25 : 0.42 + Math.random() * 0.32
+                  );
+                }, 130);
+
+                // Guard against Chromium >14s pause bug
+                keepAliveTimer = setInterval(() => {
+                  try {
+                    if (synth.speaking && !synth.paused) {
+                      synth.pause();
+                      synth.resume();
+                    }
+                  } catch {}
+                }, 10000);
+              };
+
+              utterance.onboundary = () => {
+                if (genId !== speechGenIdRef.current) return;
+                setSpeechAmplitude(0.48 + Math.random() * 0.42);
+                if (decayTimer) clearTimeout(decayTimer);
+                decayTimer = setTimeout(() => {
+                  if (isSpeakingRef.current && genId === speechGenIdRef.current) {
+                    setSpeechAmplitude(0.24);
+                  }
+                }, 145);
+              };
+
+              utterance.onend = () => {
+                finish(true);
+              };
+
+              utterance.onerror = (evt: any) => {
+                const errType = String(evt?.error || '');
+                // Never treat intentional cancel/interruption as failure
+                if (errType === 'interrupted' || errType === 'canceled') {
+                  finish(false);
+                } else {
+                  finish(false);
+                }
+              };
+
+              // Important: do NOT call synth.cancel() here — queued utterances must chain smoothly!
+              synth.speak(utterance);
+            } catch {
+              resolve(false);
+            }
+          };
+
+          // Wait briefly only if an explicit cancel() happened in the last 55ms
+          const sinceCancel = performance.now() - lastSpeechCancelAtRef.current;
+          if (sinceCancel < 55) {
+            setTimeout(startUtterance, 55 - sinceCancel);
+          } else {
+            startUtterance();
           }
         });
 
       if (base64Wav) {
         const envelope = buildWavAmplitudeEnvelope(base64Wav, 50);
         const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
-        audio.playbackRate = settingsRef.current.voiceSpeed || 1.0;
+        audio.playbackRate = Math.max(
+          0.65,
+          Math.min(1.65, (settingsRef.current.voiceSpeed || identity.baseRate) * prosody.rateMult)
+        );
         audio.volume = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
         currentAudioRef.current = audio;
 
@@ -353,10 +692,18 @@ export function useVoiceInteractionController({
         };
 
         const played = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (currentAudioRef.current === audio) currentAudioRef.current = null;
+            resolve(ok);
+          };
+
           audio.onplay = () => {
             if (genId !== speechGenIdRef.current) {
               audio.pause();
-              resolve(true);
+              finish(false);
               return;
             }
             if (!isSpeakingRef.current) {
@@ -366,23 +713,19 @@ export function useVoiceInteractionController({
             }
             startEnvelopeLoop();
           };
-          audio.onended = () => {
-            if (currentAudioRef.current === audio) currentAudioRef.current = null;
-            resolve(true);
-          };
-          audio.onerror = () => {
-            if (currentAudioRef.current === audio) currentAudioRef.current = null;
-            resolve(false);
-          };
-          audio.play().catch(() => resolve(false));
+          audio.onended = () => finish(true);
+          audio.onerror = () => finish(false);
+          audio.play().catch(() => finish(false));
         });
 
-        if (played) return;
+        if (played) return true;
+        // If audio element failed mid-stream, fall back cleanly & lock stream consistency
+        streamLockedProviderRef.current = { genId, provider: 'browser' };
       }
 
-      await playBrowserSpeech();
+      return await playBrowserSpeech();
     },
-    [onStateEvent, stopEnvelopeSync]
+    [onStateEvent, refreshCachedBrowserVoice, stopEnvelopeSync]
   );
 
   const drainSentenceQueue = useCallback(
@@ -390,18 +733,42 @@ export function useVoiceInteractionController({
       if (queueDrainingRef.current) return;
       queueDrainingRef.current = true;
 
+      let consecutivePlaybackFailures = 0;
+
       try {
         while (genId === speechGenIdRef.current) {
           const next = sentenceQueueRef.current.shift();
           if (!next) {
             if (streamEndedRef.current) break;
-            // Wait briefly for next streamed sentence chunk
             await new Promise((r) => setTimeout(r, 40));
             continue;
           }
 
-          const wav = await next.audioPromise;
+          const lockedBefore = streamLockedProviderRef.current;
+          const shouldUseBrowser =
+            (lockedBefore.genId === genId && lockedBefore.provider === 'browser') ||
+            Date.now() < ttsCooldownUntilRef.current;
+
+          const resolvedWav = shouldUseBrowser
+            ? null
+            : await (next.audioPromise ?? fetchTtsWav(next.text, genId, next.cue));
           if (genId !== speechGenIdRef.current) break;
+
+          const locked = streamLockedProviderRef.current;
+          const wav =
+            locked.genId === genId && locked.provider === 'browser' ? null : resolvedWav;
+
+          // Prefetch only the single next queued segment while the current WAV plays
+          if (
+            wav &&
+            sentenceQueueRef.current.length > 0 &&
+            sentenceQueueRef.current[0].audioPromise === null &&
+            !(locked.genId === genId && locked.provider === 'browser') &&
+            Date.now() >= ttsCooldownUntilRef.current
+          ) {
+            const upcoming = sentenceQueueRef.current[0];
+            upcoming.audioPromise = fetchTtsWav(upcoming.text, genId, upcoming.cue);
+          }
 
           if (next.cue?.pauseBeforeMs && next.cue.pauseBeforeMs > 0) {
             const beatMs = Math.min(320, Math.max(0, next.cue.pauseBeforeMs));
@@ -409,8 +776,22 @@ export function useVoiceInteractionController({
             if (genId !== speechGenIdRef.current) break;
           }
 
-          streamOnSentenceStartRef.current?.(next.index, next.text, next.cue);
-          await playSingleSegment(next.text, wav, genId);
+          if (next.index !== lastReportedSentenceIdxRef.current) {
+            lastReportedSentenceIdxRef.current = next.index;
+            streamOnSentenceStartRef.current?.(next.index, next.text, next.cue);
+          }
+
+          const ok = await playSingleSegment(next.text, wav, genId, next.cue);
+          if (!ok && genId === speechGenIdRef.current) {
+            consecutivePlaybackFailures += 1;
+            if (consecutivePlaybackFailures >= 2) {
+              onVoiceError(
+                'Voice playback could not start in this browser. The written explanation remains available on screen.'
+              );
+            }
+          } else {
+            consecutivePlaybackFailures = 0;
+          }
         }
       } finally {
         if (genId === speechGenIdRef.current) {
@@ -430,7 +811,7 @@ export function useVoiceInteractionController({
         }
       }
     },
-    [onStateEvent, playSingleSegment, stopEnvelopeSync]
+    [onStateEvent, onVoiceError, playSingleSegment, stopEnvelopeSync]
   );
 
   const beginSpeechStream = useCallback(
@@ -441,7 +822,9 @@ export function useVoiceInteractionController({
       stopSpeaking(false);
       const genId = ++speechGenIdRef.current;
       sentenceQueueRef.current = [];
-      queueSentenceCounterRef.current = 0;
+      logicalSentenceCounterRef.current = 0;
+      lastReportedSentenceIdxRef.current = -1;
+      streamLockedProviderRef.current = { genId, provider: null };
       streamEndedRef.current = false;
       streamOnEndedRef.current = onAllEnded;
       streamOnSentenceStartRef.current = onSentenceStart;
@@ -456,27 +839,44 @@ export function useVoiceInteractionController({
       if (!clean || !settingsRef.current.voiceOutputEnabled) return;
       if (genId !== speechGenIdRef.current) return;
 
-      const idx = queueSentenceCounterRef.current++;
-      const audioPromise = fetchTtsWav(clean, genId, cue);
-      sentenceQueueRef.current.push({ text: clean, index: idx, cue, audioPromise });
+      const logicalIdx = logicalSentenceCounterRef.current++;
+      const subChunks = splitOversizedSpeechSegment(clean, 195);
+
+      for (let i = 0; i < subChunks.length; i++) {
+        const subText = subChunks[i];
+        const subCue: SpeechCueOptions | undefined =
+          i === 0 ? cue : cue ? { ...cue, pauseBeforeMs: 0 } : undefined;
+        const canEagerFetch =
+          !queueDrainingRef.current &&
+          sentenceQueueRef.current.length === 0 &&
+          !(
+            streamLockedProviderRef.current.genId === genId &&
+            streamLockedProviderRef.current.provider === 'browser'
+          ) &&
+          Date.now() >= ttsCooldownUntilRef.current;
+        sentenceQueueRef.current.push({
+          text: subText,
+          index: logicalIdx,
+          cue: subCue,
+          audioPromise: canEagerFetch ? fetchTtsWav(subText, genId, subCue) : null,
+        });
+      }
+
       void drainSentenceQueue(genId);
     },
     [drainSentenceQueue, fetchTtsWav]
   );
 
-  const finishSpeechStream = useCallback(
-    (genId: number) => {
-      if (genId !== speechGenIdRef.current) return;
-      streamEndedRef.current = true;
-      if (!queueDrainingRef.current && sentenceQueueRef.current.length === 0) {
-        const cb = streamOnEndedRef.current;
-        streamOnEndedRef.current = undefined;
-        streamOnSentenceStartRef.current = undefined;
-        cb?.();
-      }
-    },
-    []
-  );
+  const finishSpeechStream = useCallback((genId: number) => {
+    if (genId !== speechGenIdRef.current) return;
+    streamEndedRef.current = true;
+    if (!queueDrainingRef.current && sentenceQueueRef.current.length === 0) {
+      const cb = streamOnEndedRef.current;
+      streamOnEndedRef.current = undefined;
+      streamOnSentenceStartRef.current = undefined;
+      cb?.();
+    }
+  }, []);
 
   const speakText = useCallback(
     async (
@@ -499,6 +899,9 @@ export function useVoiceInteractionController({
       }
 
       const genId = ++speechGenIdRef.current;
+      logicalSentenceCounterRef.current = 0;
+      lastReportedSentenceIdxRef.current = -1;
+      streamLockedProviderRef.current = { genId, provider: null };
       streamEndedRef.current = true;
       streamOnEndedRef.current = onEnded;
 
@@ -510,12 +913,17 @@ export function useVoiceInteractionController({
           audioPromise: Promise.resolve(preloadedAudioBase64),
         });
       } else {
-        sentenceQueueRef.current.push({
-          text,
-          index: 0,
-          cue: { emotion, tone },
-          audioPromise: fetchTtsWav(text, genId, { emotion, tone }),
-        });
+        const segments = splitOversizedSpeechSegment(text, 195);
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i];
+          const eagerFetch = i === 0 && Date.now() >= ttsCooldownUntilRef.current;
+          sentenceQueueRef.current.push({
+            text: seg,
+            index: 0,
+            cue: { emotion, tone },
+            audioPromise: eagerFetch ? fetchTtsWav(seg, genId, { emotion, tone }) : null,
+          });
+        }
       }
       await drainSentenceQueue(genId);
     },
@@ -532,7 +940,9 @@ export function useVoiceInteractionController({
         : MediaRecorder.isTypeSupported('audio/mp4')
         ? 'audio/mp4'
         : '';
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
       audioChunksRef.current = [];
 
@@ -590,7 +1000,8 @@ export function useVoiceInteractionController({
           setInterimTranscript('');
           onTranscriptReady(trData.transcript);
         } catch (err: any) {
-          const errMessage = err?.message || 'Voice transcription failed. You can also type below.';
+          const errMessage =
+            err?.message || 'Voice transcription failed. You can also type below.';
           setInterimTranscript('');
           onStateEvent('REQUEST_FAILURE', undefined, errMessage);
           onVoiceError(errMessage);
@@ -604,7 +1015,8 @@ export function useVoiceInteractionController({
       onStateEvent('USER_STARTS_VOICE');
       setInterimTranscript('Listening... Tap mic again to send.');
     } catch {
-      const errMessage = 'Microphone permission unavailable. Allow microphone access or type below.';
+      const errMessage =
+        'Microphone permission unavailable. Allow microphone access or type below.';
       setIsRecordingAudio(false);
       setIsVoiceActive(false);
       isVoiceActiveRef.current = false;
@@ -690,7 +1102,8 @@ export function useVoiceInteractionController({
       recognition.onerror = (event: any) => {
         const errCode = event.error;
         if (errCode === 'not-allowed' || errCode === 'audio-capture') {
-          const errMessage = 'Microphone permission blocked. Allow mic access or type below.';
+          const errMessage =
+            'Microphone permission blocked. Allow mic access or type below.';
           isVoiceActiveRef.current = false;
           setIsVoiceActive(false);
           setInterimTranscript('');
@@ -699,7 +1112,11 @@ export function useVoiceInteractionController({
           return;
         }
 
-        if (errCode === 'network' || errCode === 'service-not-allowed' || errCode === 'aborted') {
+        if (
+          errCode === 'network' ||
+          errCode === 'service-not-allowed' ||
+          errCode === 'aborted'
+        ) {
           if (!receivedFinal && isVoiceActiveRef.current) {
             useRecorderFallbackRef.current = true;
             isVoiceActiveRef.current = false;
@@ -736,7 +1153,14 @@ export function useVoiceInteractionController({
       useRecorderFallbackRef.current = true;
       void startAudioRecorder();
     }
-  }, [onStateEvent, onTranscriptReady, onUserFinishedSpeaking, onVoiceError, startAudioRecorder, stopSpeaking]);
+  }, [
+    onStateEvent,
+    onTranscriptReady,
+    onUserFinishedSpeaking,
+    onVoiceError,
+    startAudioRecorder,
+    stopSpeaking,
+  ]);
 
   const abortRecognition = useCallback(() => {
     if (recognitionRef.current) {

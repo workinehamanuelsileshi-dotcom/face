@@ -59,10 +59,23 @@ export class ExplanationEngine {
   }
 
   static splitIntoSpokenSentences(text: string): string[] {
-    if (!text.trim()) return [];
-    const matches = text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g);
-    if (!matches) return [text.trim()];
-    return matches.map((s) => s.trim()).filter(Boolean);
+    const normalized = text.replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!normalized) return [];
+    const matches = normalized.match(/[^.!?]+[.!?]+["'”’)\]]*(?=\s+|$)|[^.!?]+$/g);
+    if (!matches) return [normalized];
+
+    const merged: string[] = [];
+    for (const rawPart of matches) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      // Avoid tiny standalone abbreviations/initials (e.g. "U.S." or "e.g.") as isolated spoken turns
+      if (merged.length > 0 && part.length < 10 && !/[!?]$/.test(part)) {
+        merged[merged.length - 1] = `${merged[merged.length - 1]} ${part}`.trim();
+      } else {
+        merged.push(part);
+      }
+    }
+    return merged.length > 0 ? merged : [normalized];
   }
 
   static extractTopicFromPayload(payload: PresentationPayload | null): string {

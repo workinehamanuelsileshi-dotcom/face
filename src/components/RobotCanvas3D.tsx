@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CharacterProfileId,
   CommunicationState,
   ExplainerSubjectDomain,
+  ExpressionAnimationPreferences,
   ExpressionBlend,
+  InteractionPreferences,
   PresentationLayoutType,
   PresentationMode,
   PresentationPayload,
@@ -19,11 +22,19 @@ import {
   Projected3DCallout,
   SpatialSceneController,
 } from '../controllers/SpatialSceneController';
+import { DEFAULT_CHARACTER_PROFILE_ID } from '../profiles/CharacterProfile';
+import {
+  DEFAULT_EXPRESSION_ANIMATION,
+  DEFAULT_INTERACTION_PREFS,
+} from '../utils/storage';
 import { SpatialPresenterCharacter } from './SpatialPresenterCharacter';
 
 interface RobotCanvas3DProps {
   mode: PresentationMode;
   theme: Theme;
+  characterId?: CharacterProfileId;
+  expressionAnimation?: ExpressionAnimationPreferences;
+  interaction?: InteractionPreferences;
   faceState: CommunicationState;
   expressionBlend?: ExpressionBlend;
   researchPhase: ResearchPhase;
@@ -39,6 +50,8 @@ interface RobotCanvas3DProps {
   activeProcessStepIndex: number;
   activeSentenceIndex?: number;
   spokenText: string;
+  lastUserMessage?: string;
+  isPausedForReading?: boolean;
   reducedMotion: boolean;
   renderQuality: RenderQualityMode;
   selected3DObject: SpatialSelectionInfo | null;
@@ -62,12 +75,15 @@ interface RobotCanvas3DProps {
 }
 
 /**
- * Isolated WebGL host for the unified interactive 3D robot & spatial laboratory.
+ * Isolated WebGL host for the unified interactive 3D character & spatial laboratory.
  * Uses refs for live animation state so React updates never tear down or recreate the WebGL context.
  */
 export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
   mode,
   theme,
+  characterId = DEFAULT_CHARACTER_PROFILE_ID,
+  expressionAnimation = DEFAULT_EXPRESSION_ANIMATION,
+  interaction = DEFAULT_INTERACTION_PREFS,
   faceState,
   expressionBlend,
   researchPhase,
@@ -83,6 +99,8 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
   activeProcessStepIndex,
   activeSentenceIndex = 0,
   spokenText,
+  lastUserMessage = '',
+  isPausedForReading = false,
   reducedMotion,
   renderQuality,
   selected3DObject,
@@ -108,6 +126,9 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
   const liveStateRef = useRef({
     mode,
     theme,
+    characterId,
+    expressionAnimation,
+    interaction,
     faceState,
     expressionBlend,
     researchPhase,
@@ -123,6 +144,8 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
     activeProcessStepIndex,
     activeSentenceIndex,
     spokenText,
+    lastUserMessage,
+    isPausedForReading,
     reducedMotion,
     renderQuality,
     selected3DObject,
@@ -135,6 +158,9 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
   liveStateRef.current = {
     mode,
     theme,
+    characterId,
+    expressionAnimation,
+    interaction,
     faceState,
     expressionBlend,
     researchPhase,
@@ -150,6 +176,8 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
     activeProcessStepIndex,
     activeSentenceIndex,
     spokenText,
+    lastUserMessage,
+    isPausedForReading,
     reducedMotion,
     renderQuality,
     selected3DObject,
@@ -268,8 +296,10 @@ export const RobotCanvas3D: React.FC<RobotCanvas3DProps> = ({
     return (
       <div className="w-full h-full flex items-center justify-center">
         <SpatialPresenterCharacter
+          characterId={characterId}
           state={faceState}
           theme={theme}
+          expressionBlend={expressionBlend}
           speechAmplitude={speechAmplitude}
           isSpeaking={isSpeaking}
           acknowledgmentNonce={acknowledgmentNonce}

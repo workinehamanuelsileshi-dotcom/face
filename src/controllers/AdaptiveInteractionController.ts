@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AttachmentPayload,
+  CharacterProfileId,
   CommunicationState,
   ExplainerActionType,
   ExplainerSubjectDomain,
   ExplanationDepth,
+  ExpressionAnimationPreferences,
   ExpressionBlend,
   InteractionEventType,
+  InteractionPreferences,
   Message,
+  PersonalityPreferences,
   PresentationCard,
   PresentationPayload,
   PresentationViewType,
@@ -18,13 +22,21 @@ import {
   SpatialSceneCommand,
   SpatialSelectionInfo,
 } from '../types';
+import { DEFAULT_CHARACTER_PROFILE_ID } from '../profiles/CharacterProfile';
+import {
+  DEFAULT_EXPRESSION_ANIMATION,
+  DEFAULT_INTERACTION_PREFS,
+  DEFAULT_PERSONALITY,
+} from '../utils/storage';
 import { IntentClassificationEngine } from '../engines/IntentClassificationEngine';
 import { NewsPresentationEngine } from '../engines/NewsPresentationEngine';
 import { ResearchPresentationEngine } from '../engines/ResearchPresentationEngine';
 import { ExplanationStructureEngine } from '../engines/ExplanationStructureEngine';
+import { ExplanationEngine } from '../engines/ExplanationEngine';
 import { CompanionPersonalityEngine } from '../engines/CompanionPersonalityEngine';
 import { ConversationalHumorEngine } from '../engines/ConversationalHumorEngine';
 import { EmotionContextInterpreter } from '../engines/EmotionContextInterpreter';
+import { resolveVoiceIdentity } from '../profiles/CharacterProfile';
 import { useConversationContextManager } from './ConversationContextManager';
 import { usePresentationModeController } from './PresentationModeController';
 import { useSpatialCameraController } from './SpatialCameraController';
@@ -43,6 +55,10 @@ import { SpatialPersistenceManager } from './SpatialPersistenceManager';
 import type { SpeechCueOptions } from './VoiceInteractionController';
 
 interface UseAdaptiveInteractionOptions {
+  characterId?: CharacterProfileId;
+  personality?: PersonalityPreferences;
+  expressionAnimation?: ExpressionAnimationPreferences;
+  interaction?: InteractionPreferences;
   faceState: CommunicationState;
   isSpeaking: boolean;
   voiceName: string;
@@ -105,6 +121,10 @@ function enrichPresentation(
 }
 
 export function useAdaptiveInteractionController({
+  characterId = DEFAULT_CHARACTER_PROFILE_ID,
+  personality = DEFAULT_PERSONALITY,
+  expressionAnimation = DEFAULT_EXPRESSION_ANIMATION,
+  interaction = DEFAULT_INTERACTION_PREFS,
   faceState,
   isSpeaking,
   voiceName,
@@ -132,7 +152,7 @@ export function useAdaptiveInteractionController({
     buildPresentationContext,
   } = useConversationContextManager();
 
-  const presentationCtrl = usePresentationModeController();
+  const presentationCtrl = usePresentationModeController(interaction.defaultMode);
   const researchOrchestrator = useResearchSequenceOrchestrator();
   const modeRef = useRef(presentationCtrl.mode);
   modeRef.current = presentationCtrl.mode;
@@ -345,6 +365,14 @@ export function useAdaptiveInteractionController({
   autoListenRef.current = autoListen;
   const isVoiceActiveRef = useRef(isVoiceActive);
   isVoiceActiveRef.current = isVoiceActive;
+  const characterIdRef = useRef(characterId);
+  characterIdRef.current = characterId;
+  const personalityRef = useRef(personality);
+  personalityRef.current = personality;
+  const expressionAnimationRef = useRef(expressionAnimation);
+  expressionAnimationRef.current = expressionAnimation;
+  const interactionRef = useRef(interaction);
+  interactionRef.current = interaction;
 
   const activeAbortRef = useRef<AbortController | null>(null);
 
@@ -373,6 +401,11 @@ export function useAdaptiveInteractionController({
       const effectiveInputText =
         cleanText ||
         (activeAttachment ? `Explain the attached file "${activeAttachment.name}".` : '');
+
+      // Preserve active explanation progress if user interrupts mid-speech with a side question
+      if (isSpeaking) {
+        explainer.preserveInterruptionBookmark();
+      }
 
       stopSpeaking(false);
       abortRecognition();
@@ -483,6 +516,8 @@ export function useAdaptiveInteractionController({
         currentMode: presentationCtrl.mode,
         researchPhase: researchOrchestrator.researchState.phase,
         intent,
+        autoModeSwitch: interactionRef.current.autoModeSwitch,
+        autoVisualExplain: interactionRef.current.autoVisualExplain,
       });
 
       if (adaptivePlan.shouldReturnToCloseUp) {
@@ -538,7 +573,7 @@ export function useAdaptiveInteractionController({
           initSimulationValues(enriched);
           presentationCtrl.openPresentation(enriched, intent.requestedView);
           researchOrchestrator.handlePresentationReady(enriched, enriched.focusCardId);
-          explainer.recordSpokenResponse(cached.response);
+          explainer.recordSpokenResponse(cached.response, enriched.topic);
           appendMessage({
             id: `${Date.now()}_a`,
             role: 'assistant',
@@ -547,9 +582,38 @@ export function useAdaptiveInteractionController({
           });
           setLiveCaption({ role: 'assistant', text: cached.response });
           sendEvent('AI_UNDERSTOOD');
-          await voicePresentation.narrateResponse(cached.response, null, () => {
-            researchOrchestrator.markSpeechFinished(true);
+
+          const cachedSentences = ExplanationEngine.splitIntoSpokenSentences(cached.response);
+          const cachedGenId = beginSpeechStream(
+            () => {
+              explainer.clearSpeechBookmark();
+              researchOrchestrator.markSpeechFinished(true);
+              if (isVoiceActiveRef.current && autoListenRef.current) {
+                startListening();
+              }
+            },
+            (sentenceIdx, _s, cue) => {
+              explainer.markSentenceStarted(sentenceIdx);
+              presenterSync.syncWithSpokenSentence(sentenceIdx);
+              if (cue?.blend) onExpressionChange?.(cue.blend);
+            }
+          );
+          cachedSentences.forEach((sentence) => {
+            const blend = EmotionContextInterpreter.interpret({
+              faceState: 'speaking',
+              userText: effectiveInputText,
+              assistantText: sentence,
+              isSpeaking: true,
+              isExplainer: true,
+              reactionFrequency: expressionAnimationRef.current.reactionFrequency,
+            });
+            enqueueSpeechSentence(sentence, cachedGenId, {
+              emotion: blend.primary,
+              tone: blend.deliveryTone,
+              blend,
+            });
           });
+          finishSpeechStream(cachedGenId);
           return;
         }
       }
@@ -564,8 +628,22 @@ export function useAdaptiveInteractionController({
       const { personalityContext, humorAssessment } =
         personalityEngineRef.current!.prepareTurnContext(
           effectiveInputText,
-          messagesRef.current
+          messagesRef.current,
+          {
+            characterId: characterIdRef.current,
+            personality: personalityRef.current,
+          }
         );
+
+      const isExplainerContext = Boolean(
+        intent.isExplainerRequest ||
+          explainer.explainerModeRef.current ||
+          presentationCtrl.activePresentation?.layoutType === 'explainer'
+      );
+      const isMainExplanationTurn = Boolean(
+        isExplainerContext &&
+          intent.commandType !== 'dismiss_presentation'
+      );
 
       const tier = ResponseLatencyController.resolveTier(intent);
       const timeoutMs = ResponseLatencyController.getTimeoutMs(tier);
@@ -573,8 +651,18 @@ export function useAdaptiveInteractionController({
       activeAbortRef.current = abortController;
       const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
+      let completedNormally = false;
+      const enqueuedSentences: string[] = [];
+      let openedPresentation = false;
+      let acknowledgedStream = false;
+      let prevStreamedSentence = '';
+      let latestServerCue: ExpressionBlend | null = null;
+
       const speechGenId = beginSpeechStream(
         () => {
+          if (completedNormally && isMainExplanationTurn) {
+            explainer.clearSpeechBookmark();
+          }
           researchOrchestrator.markSpeechFinished(modeRef.current === 'intelligence');
           if (isVoiceActiveRef.current && autoListenRef.current) {
             startListening();
@@ -588,12 +676,6 @@ export function useAdaptiveInteractionController({
           }
         }
       );
-
-      let sentAnySentence = false;
-      let openedPresentation = false;
-      let acknowledgedStream = false;
-      let prevStreamedSentence = '';
-      let latestServerCue: ExpressionBlend | null = null;
 
       const finishTurnUi = () => {
         if (isProcessingRef.current) {
@@ -661,23 +743,31 @@ export function useAdaptiveInteractionController({
                 setLiveCaption({ role: 'assistant', text: accumulated });
               },
               onSentenceReady: (sentence, idx, sentenceCue) => {
-                sentAnySentence = true;
+                const cleanSentence = sentence.trim();
+                if (!cleanSentence) return;
                 if (!acknowledgedStream) {
                   acknowledgedStream = true;
                   sendEvent('AI_UNDERSTOOD');
                 }
                 finishTurnUi();
+
+                const sentenceIndex = enqueuedSentences.length;
+                enqueuedSentences.push(cleanSentence);
+                explainer.registerStreamedSentence(sentenceIndex, cleanSentence);
+
                 const timing = ConversationalHumorEngine.analyzeSentenceTiming(
-                  sentence,
+                  cleanSentence,
                   idx,
                   prevStreamedSentence
                 );
-                prevStreamedSentence = sentence;
+                prevStreamedSentence = cleanSentence;
                 const resolvedBlend = EmotionContextInterpreter.interpret({
                   faceState: 'speaking',
                   userText: effectiveInputText,
-                  assistantText: sentence,
+                  assistantText: cleanSentence,
                   isSpeaking: true,
+                  isExplainer: isExplainerContext,
+                  reactionFrequency: expressionAnimationRef.current.reactionFrequency,
                   serverCue: timing.emotionOverride
                     ? {
                         primary: timing.emotionOverride,
@@ -686,7 +776,7 @@ export function useAdaptiveInteractionController({
                     : sentenceCue || latestServerCue,
                 });
                 onExpressionChange?.(resolvedBlend);
-                enqueueSpeechSentence(sentence, speechGenId, {
+                enqueueSpeechSentence(cleanSentence, speechGenId, {
                   emotion: resolvedBlend.primary,
                   tone: resolvedBlend.deliveryTone,
                   pauseBeforeMs: timing.pauseBeforeMs,
@@ -694,6 +784,14 @@ export function useAdaptiveInteractionController({
                 });
               },
               onPresentation: (presentation, targetView, focusCardId) => {
+                const canShowStage =
+                  adaptivePlan.shouldShowLaboratory ||
+                  interactionRef.current.autoModeSwitch ||
+                  modeRef.current === 'intelligence' ||
+                  intent.commandType === 'intelligence_request' ||
+                  intent.commandType === 'explain_visual' ||
+                  Boolean(intent.isExplainerRequest);
+                if (!canShowStage) return;
                 openedPresentation = true;
                 setIsStreamSearching(false);
                 const enriched = enrichPresentation(presentation, targetDepth);
@@ -713,14 +811,15 @@ export function useAdaptiveInteractionController({
             }
           );
         } catch (streamErr: any) {
-          if (abortController.signal.aborted || sentAnySentence) {
+          if (abortController.signal.aborted || enqueuedSentences.length > 0) {
             throw streamErr;
           }
           // Fallback to single-shot JSON endpoint only if SSE failed before streaming started
+          const fallbackVoice = resolveVoiceIdentity(voiceNameRef.current).voiceName;
           const fallback = await sendAssistantTurn({
             sessionId: sessionIdRef.current,
             messages: modelMessages,
-            voiceName: voiceNameRef.current || 'Kore',
+            voiceName: fallbackVoice,
             intent,
             presentationContext: snapshot,
             personalityContext,
@@ -744,10 +843,14 @@ export function useAdaptiveInteractionController({
         }
 
         clearTimeout(timeoutId);
+        completedNormally = true;
 
         personalityEngineRef.current!.recordAssistantReply(
           result.response,
-          humorAssessment.shouldUseHumor || result.companionCue?.primary === 'amused'
+          humorAssessment.shouldUseHumor ||
+            result.companionCue?.primary === 'amused' ||
+            result.companionCue?.primary === 'playful',
+          result.companionCue?.primary || latestServerCue?.primary
         );
 
         const finalBlend =
@@ -758,10 +861,15 @@ export function useAdaptiveInteractionController({
             userText: effectiveInputText,
             assistantText: result.response,
             isSpeaking: true,
+            isExplainer: isExplainerContext || result.mode === 'intelligence',
+            reactionFrequency: expressionAnimationRef.current.reactionFrequency,
           });
         onExpressionChange?.(finalBlend);
 
-        explainer.recordSpokenResponse(result.response);
+        explainer.syncStreamedResponse(result.response, {
+          isMainExplanation: isMainExplanationTurn,
+          topicHint: result.presentation?.topic || presentationCtrl.activePresentation?.topic,
+        });
         appendMessage({
           id: `${Date.now()}_a`,
           role: 'assistant',
@@ -783,6 +891,12 @@ export function useAdaptiveInteractionController({
           result.mode === 'intelligence' &&
           result.presentation &&
           !openedPresentation &&
+          (adaptivePlan.shouldShowLaboratory ||
+            interactionRef.current.autoModeSwitch ||
+            modeRef.current === 'intelligence' ||
+            intent.commandType === 'intelligence_request' ||
+            intent.commandType === 'explain_visual' ||
+            Boolean(intent.isExplainerRequest)) &&
           (result.presentationAction === 'open' ||
             result.presentationAction === 'update' ||
             !presentationCtrl.activePresentation)
@@ -833,12 +947,41 @@ export function useAdaptiveInteractionController({
         }
         finishTurnUi();
 
-        if (!sentAnySentence && result.response.trim()) {
-          enqueueSpeechSentence(result.response, speechGenId, {
-            emotion: finalBlend.primary,
-            tone: finalBlend.deliveryTone,
-            blend: finalBlend,
-          });
+        // Canonical sentence tail reconciliation: guarantees EVERY sentence of result.response
+        // is split and queued in order even on non-streaming fallback, tool calls, or partial SSE.
+        const canonicalSentences = ExplanationEngine.splitIntoSpokenSentences(result.response);
+        if (canonicalSentences.length > enqueuedSentences.length) {
+          const remainingSentences = canonicalSentences.slice(enqueuedSentences.length);
+          for (let rIdx = 0; rIdx < remainingSentences.length; rIdx++) {
+            const sentence = remainingSentences[rIdx];
+            const globalIdx = enqueuedSentences.length + rIdx;
+            const timing = ConversationalHumorEngine.analyzeSentenceTiming(
+              sentence,
+              globalIdx,
+              prevStreamedSentence
+            );
+            prevStreamedSentence = sentence;
+            const sentenceBlend = EmotionContextInterpreter.interpret({
+              faceState: 'speaking',
+              userText: effectiveInputText,
+              assistantText: sentence,
+              isSpeaking: true,
+              isExplainer: isExplainerContext || result.mode === 'intelligence',
+              reactionFrequency: expressionAnimationRef.current.reactionFrequency,
+              serverCue: timing.emotionOverride
+                ? {
+                    primary: timing.emotionOverride,
+                    deliveryTone: timing.toneOverride,
+                  }
+                : finalBlend,
+            });
+            enqueueSpeechSentence(sentence, speechGenId, {
+              emotion: sentenceBlend.primary,
+              tone: sentenceBlend.deliveryTone,
+              pauseBeforeMs: timing.pauseBeforeMs,
+              blend: sentenceBlend,
+            });
+          }
         }
         finishSpeechStream(speechGenId);
       } catch (err: any) {
@@ -869,6 +1012,7 @@ export function useAdaptiveInteractionController({
       explainer,
       finishSpeechStream,
       initSimulationValues,
+      isSpeaking,
       messagesRef,
       onExpressionChange,
       presentationCtrl,
@@ -879,9 +1023,15 @@ export function useAdaptiveInteractionController({
       sessionIdRef,
       startListening,
       stopSpeaking,
-      voicePresentation,
     ]
   );
+
+  const interruptExplanationSpeech = useCallback(() => {
+    if (isSpeaking) {
+      explainer.preserveInterruptionBookmark();
+      stopSpeaking(true);
+    }
+  }, [explainer, isSpeaking, stopSpeaking]);
 
   submitPromptRef.current = async (prompt: string, overrideDepth?: ExplanationDepth) => {
     await submitUserInput(prompt, { overrideDepth });
@@ -1243,6 +1393,13 @@ export function useAdaptiveInteractionController({
     [clarificationState, submitUserInput]
   );
 
+  const lastUserMessage = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return messages[i].content;
+    }
+    return '';
+  })();
+
   return {
     messages,
     messagesRef,
@@ -1252,6 +1409,7 @@ export function useAdaptiveInteractionController({
     researchState: researchOrchestrator.researchState,
     liveCaption,
     spokenText: liveCaption?.role === 'assistant' ? liveCaption.text : '',
+    lastUserMessage,
     setLiveCaption,
     mode: presentationCtrl.mode,
     activePresentation: presentationCtrl.activePresentation,
@@ -1269,7 +1427,9 @@ export function useAdaptiveInteractionController({
     activeSentenceIndex: presenterSync.activeSentenceIndex,
     activeProcessStepIndex: presenterSync.activeProcessStepIndex,
     canResumeExplanation:
-      presentationCtrl.isPausedForReading && explainer.speechProgress.sentences.length > 0,
+      (presentationCtrl.isPausedForReading ||
+        explainer.speechProgress.pausedAtIndex !== null) &&
+      explainer.speechProgress.sentences.length > 0,
     renderQuality,
     setRenderQuality,
     selected3DObject,
@@ -1313,6 +1473,7 @@ export function useAdaptiveInteractionController({
     selectChartPoint: handleSelectChartPointSynced,
     stepSection: presentationCtrl.stepSection,
     pauseReadingOrResume: explainer.togglePauseOrResume,
+    interruptExplanationSpeech,
     askAboutSelection,
   };
 }

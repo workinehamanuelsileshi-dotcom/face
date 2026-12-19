@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { SpatialSelectionInfo } from '../types';
-import { RobotRigHandles } from '../3d/Robot3DModel';
 import { CameraOrchestrationController } from './CameraOrchestrationController';
 import { SpatialLayoutController } from './SpatialLayoutController';
 
@@ -25,7 +24,7 @@ type DragMode = 'none' | 'panel' | 'rotate_model' | 'orbit';
 
 /**
  * Handles real 3D pointer, wheel, and touch interactions across the shared Three.js canvas:
- * - Click / Tap selection on 3D panels, 3D chart bars, 3D diagram nodes, 3D Knowledge Graph nodes, 3D Explainer sub-parts, and robot
+ * - Click / Tap selection on 3D panels, 3D chart bars, 3D diagram nodes, 3D Knowledge Graph nodes, 3D Explainer sub-parts, and character
  * - Direct dragging of 3D spatial panels along view-aligned depth planes
  * - Direct dragging on 3D charts, diagrams, knowledge graphs, and Explainer models to rotate them
  * - Gentle empty-space orbit drag + mouse wheel & touch pinch zoom
@@ -128,7 +127,7 @@ export class ThreeDObjectInteractionController {
     e: PointerEvent,
     dom: HTMLElement,
     camera: THREE.Camera,
-    rig: RobotRigHandles,
+    characterRoot: THREE.Object3D | null,
     targets: InteractiveSceneTargets,
     cameraCtrl: CameraOrchestrationController,
     layoutCtrl: SpatialLayoutController,
@@ -198,8 +197,10 @@ export class ThreeDObjectInteractionController {
     }
 
     hooks.onHoverChange(null);
-    const robotHits = this.raycaster.intersectObject(rig.root, true);
-    this.lastHoverCursor = robotHits.length > 0 ? 'pointer' : 'default';
+    const characterHits = characterRoot
+      ? this.raycaster.intersectObject(characterRoot, true)
+      : [];
+    this.lastHoverCursor = characterHits.length > 0 ? 'pointer' : 'default';
     return this.lastHoverCursor;
   }
 
@@ -207,7 +208,7 @@ export class ThreeDObjectInteractionController {
     e: PointerEvent,
     dom: HTMLElement,
     camera: THREE.Camera,
-    rig: RobotRigHandles,
+    characterRoot: THREE.Object3D | null,
     targets: InteractiveSceneTargets,
     hooks: InteractionHooks
   ): void {
@@ -232,13 +233,15 @@ export class ThreeDObjectInteractionController {
       return;
     }
 
-    this.raycaster.setFromCamera(this.pointerVec, camera);
-    const robotHits = this.raycaster.intersectObject(rig.root, true);
-    if (robotHits.length > 0) {
-      if (hooks.isSpeaking) {
-        hooks.onRobotInterrupt();
-      } else {
-        hooks.onRobotTap();
+    if (characterRoot) {
+      this.raycaster.setFromCamera(this.pointerVec, camera);
+      const characterHits = this.raycaster.intersectObject(characterRoot, true);
+      if (characterHits.length > 0) {
+        if (hooks.isSpeaking) {
+          hooks.onRobotInterrupt();
+        } else {
+          hooks.onRobotTap();
+        }
       }
     }
   }

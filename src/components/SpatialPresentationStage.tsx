@@ -22,12 +22,15 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  CharacterProfileId,
   ChartSeriesPoint,
   CommunicationState,
   ExplainerActionType,
   ExplainerSubjectDomain,
   ExplanationDepth,
+  ExpressionAnimationPreferences,
   ExpressionBlend,
+  InteractionPreferences,
   NewsArticleItem,
   PresentationCard,
   PresentationMode,
@@ -41,6 +44,11 @@ import {
   SpatialSelectionInfo,
   Theme,
 } from '../types';
+import { DEFAULT_CHARACTER_PROFILE_ID } from '../profiles/CharacterProfile';
+import {
+  DEFAULT_EXPRESSION_ANIMATION,
+  DEFAULT_INTERACTION_PREFS,
+} from '../utils/storage';
 import { SpatialPresentationEngine } from '../engines/SpatialPresentationEngine';
 import { RobotCanvas3D } from './RobotCanvas3D';
 import { InteractiveInformationCard } from './InteractiveInformationCard';
@@ -57,6 +65,9 @@ import { SpatialSimulationControls } from './SpatialSimulationControls';
 interface SpatialPresentationStageProps {
   mode: PresentationMode;
   theme: Theme;
+  characterId?: CharacterProfileId;
+  expressionAnimation?: ExpressionAnimationPreferences;
+  interaction?: InteractionPreferences;
   faceState: CommunicationState;
   expressionBlend?: ExpressionBlend;
   statusLabel: string;
@@ -88,6 +99,7 @@ interface SpatialPresentationStageProps {
   activeSentenceIndex: number;
   activeProcessStepIndex: number;
   spokenText: string;
+  lastUserMessage?: string;
   renderQuality: RenderQualityMode;
   selected3DObject: SpatialSelectionInfo | null;
   hovered3DObject: SpatialSelectionInfo | null;
@@ -152,6 +164,9 @@ const QUALITY_CYCLE: RenderQualityMode[] = ['auto', 'high', 'eco'];
 export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> = ({
   mode,
   theme,
+  characterId = DEFAULT_CHARACTER_PROFILE_ID,
+  expressionAnimation = DEFAULT_EXPRESSION_ANIMATION,
+  interaction = DEFAULT_INTERACTION_PREFS,
   faceState,
   expressionBlend,
   statusLabel,
@@ -175,6 +190,7 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
   activeSentenceIndex,
   activeProcessStepIndex,
   spokenText,
+  lastUserMessage = '',
   renderQuality,
   selected3DObject,
   hovered3DObject,
@@ -325,6 +341,9 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
         <RobotCanvas3D
           mode={mode}
           theme={theme}
+          characterId={characterId}
+          expressionAnimation={expressionAnimation}
+          interaction={interaction}
           faceState={faceState}
           expressionBlend={expressionBlend}
           researchPhase={researchState.phase}
@@ -340,6 +359,8 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
           activeProcessStepIndex={activeProcessStepIndex}
           activeSentenceIndex={activeSentenceIndex}
           spokenText={spokenText}
+          lastUserMessage={lastUserMessage}
+          isPausedForReading={isPausedForReading}
           reducedMotion={reducedMotion}
           renderQuality={renderQuality}
           selected3DObject={selected3DObject}
@@ -859,7 +880,13 @@ export const SpatialPresentationStage: React.FC<SpatialPresentationStageProps> =
             {inspectorOpen && (
               <aside
                 aria-label="Spatial presentation inspector"
-                className="pointer-events-auto w-full lg:w-[390px] xl:w-[420px] shrink-0 max-h-[46vh] lg:max-h-[70vh] overflow-y-auto pr-0.5 space-y-3"
+                className={`pointer-events-auto w-full shrink-0 max-h-[46vh] lg:max-h-[70vh] overflow-y-auto pr-0.5 space-y-3 ${
+                  interaction.visualPresentationStyle === 'compact'
+                    ? 'lg:w-[340px] xl:w-[360px]'
+                    : interaction.visualPresentationStyle === 'cinematic'
+                    ? 'lg:w-[410px] xl:w-[445px]'
+                    : 'lg:w-[390px] xl:w-[420px]'
+                }`}
               >
                 {spacesDrawerOpen && (
                   <div className="rounded-2xl bg-white dark:bg-[#0A1628] border border-[#2563EB]/30 dark:border-[#22D3EE]/35 p-4 space-y-2.5">

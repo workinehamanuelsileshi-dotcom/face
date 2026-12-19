@@ -1,10 +1,17 @@
 import React, { useId } from 'react';
-import { CommunicationState, Theme } from '../types';
+import {
+  CharacterProfileId,
+  CommunicationState,
+  ExpressionBlend,
+  Theme,
+} from '../types';
 import { Face } from './Face';
 
 interface SpatialPresenterCharacterProps {
+  characterId?: CharacterProfileId;
   state: CommunicationState;
   theme: Theme;
+  expressionBlend?: ExpressionBlend;
   speechAmplitude: number;
   isSpeaking: boolean;
   acknowledgmentNonce: number;
@@ -32,7 +39,6 @@ export const SpatialPresenterCharacter: React.FC<SpatialPresenterCharacterProps>
   onInterruptSpeaking,
 }) => {
   const bodyGradId = useId().replace(/:/g, '');
-
   const isPresenting = presenterPosture === 'presenting';
   const bodyVisible = bodyReveal > 0.02;
 

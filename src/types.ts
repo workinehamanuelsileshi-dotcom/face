@@ -30,24 +30,63 @@ export interface Message {
   timestamp: number;
 }
 
+export interface PersonalityPreferences {
+  humor: number;          // 0..100
+  playfulness: number;    // 0..100
+  energy: number;         // 0..100
+  warmth: number;         // 0..100
+  expressiveness: number; // 0..100
+  formality: number;      // 0..100 (0 = casual/everyday, 100 = poised/formal)
+}
+
+export interface ExpressionAnimationPreferences {
+  facialIntensity: number;          // 0..100
+  animationIntensity: number;       // 0..100
+  reactionFrequency: number;        // 0..100
+  idleIntensity: number;            // 0..100
+  presenterGestureIntensity: number;// 0..100
+}
+
+export interface InteractionPreferences {
+  defaultMode: 'companion' | 'intelligence';
+  autoModeSwitch: boolean;
+  autoVisualExplain: boolean;
+  presenterGesturesEnabled: boolean;
+  visualPresentationStyle: 'balanced' | 'cinematic' | 'compact';
+}
+
 export interface Settings {
+  characterId: CharacterProfileId;
   voiceSpeed: number;
   voiceVolume: number;
+  voiceExpressiveness: number; // 0..100
   autoListen: boolean;
   aiVoiceName: AIVoiceName;
   voiceOutputEnabled: boolean;
+  personality: PersonalityPreferences;
+  expressionAnimation: ExpressionAnimationPreferences;
+  interaction: InteractionPreferences;
 }
 
 export type CompanionEmotion =
   | 'neutral'
+  | 'calm'
   | 'happy'
+  | 'laughing'
   | 'amused'
+  | 'playful'
+  | 'excited'
   | 'surprised'
+  | 'shocked'
   | 'curious'
   | 'thinking'
   | 'confused'
   | 'concerned'
-  | 'excited'
+  | 'sad'
+  | 'crying'
+  | 'angry'
+  | 'sleepy'
+  | 'embarrassed'
   | 'focused'
   | 'listening'
   | 'speaking';
@@ -62,6 +101,7 @@ export type CompanionDeliveryTone =
   | 'thoughtful'
   | 'concerned'
   | 'focused'
+  | 'explaining'
   | 'casual'
   | 'witty';
 
@@ -73,12 +113,93 @@ export interface ExpressionBlend {
   deliveryTone?: CompanionDeliveryTone;
 }
 
+export type CharacterProfileId = 'face-ai-default';
+
+export type CharacterSpeakingContext =
+  | 'casual'
+  | 'explaining'
+  | 'excited'
+  | 'humor'
+  | 'playful'
+  | 'serious'
+  | 'question';
+
+export interface CharacterVoiceProsodyRule {
+  rateMult: number;
+  pitchOffset: number;
+  styleHint: string;
+}
+
+export interface CharacterVoiceConfig {
+  voiceName: AIVoiceName;
+  gender: 'female' | 'male';
+  displayName: string;
+  fallbackVoiceHints: string[];
+  avoidedGenderHints: string[];
+  baseRate: number;
+  basePitch: number;
+  modeProsody: Record<CharacterSpeakingContext, CharacterVoiceProsodyRule>;
+}
+
+export interface CharacterExpressionConfig {
+  expressivenessScale: number;
+  neutralSmileBias: number;
+  blinkRangeMs: [number, number];
+}
+
+export interface CharacterAnimationConfig {
+  headFollowIntensity: number;
+  gestureEnergy: number;
+  postureLeanScale: number;
+}
+
+export interface CharacterPersonalityConfig {
+  identityName: string;
+  tagline: string;
+  coreTraits: string[];
+  humorStyle: string;
+  neverClaimHumanFeelings: boolean;
+}
+
+export interface CharacterInteractionConfig {
+  companionSummary: string;
+  explainerSummary: string;
+  supportsDirectEyeLock: boolean;
+}
+
+export interface CharacterProfile {
+  id: CharacterProfileId;
+  label: string;
+  implemented: boolean;
+  voice: CharacterVoiceConfig;
+  expression: CharacterExpressionConfig;
+  animation: CharacterAnimationConfig;
+  personality: CharacterPersonalityConfig;
+  interactionStyle: CharacterInteractionConfig;
+  defaultPreferences: {
+    personality: PersonalityPreferences;
+    expressionAnimation: ExpressionAnimationPreferences;
+  };
+}
+
 export interface CompanionPersonalityContext {
-  userMoodHint: 'playful' | 'serious' | 'excited' | 'confused' | 'curious' | 'neutral';
+  characterId?: CharacterProfileId;
+  personalityPreferences?: PersonalityPreferences;
+  userMoodHint:
+    | 'playful'
+    | 'serious'
+    | 'frustrated'
+    | 'excited'
+    | 'confused'
+    | 'curious'
+    | 'neutral';
   humorAppropriate: boolean;
   recentOpeners: string[];
   recentJokeIds: string[];
   recentTopics: string[];
+  recentEmotions?: CompanionEmotion[];
+  lastTurnHadQuestion?: boolean;
+  isGreetingTurn?: boolean;
   turnCount: number;
 }
 

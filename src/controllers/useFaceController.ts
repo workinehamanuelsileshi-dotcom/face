@@ -19,9 +19,9 @@ type ControllerAction =
 
 const DEFAULT_IDLE_BLEND: ExpressionBlend = {
   primary: 'neutral',
-  secondary: 'happy',
-  secondaryWeight: 0.18,
-  intensity: 0.78,
+  secondary: null,
+  secondaryWeight: 0,
+  intensity: 0.88,
   deliveryTone: 'casual',
 };
 

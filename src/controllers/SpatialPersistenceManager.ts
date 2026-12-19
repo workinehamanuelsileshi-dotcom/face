@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   query,
@@ -24,7 +25,9 @@ import {
   PresentationViewType,
   SavedSpatialSceneState,
   SavedSpatialSpace,
+  Settings,
 } from '../types';
+import { normalizeSettings } from '../utils/storage';
 
 const LOCAL_STORAGE_KEY = 'face_ai_saved_spaces_v1';
 const MAX_SAVED_SPACES = 20;
@@ -364,6 +367,39 @@ export class SpatialPersistenceManager {
       await deleteDoc(doc(db, 'users', uid, 'spatialSpaces', safeId));
     } catch (error) {
       throw handleFirestoreError(error, OperationType.DELETE, docPath);
+    }
+  }
+
+  static async loadUserPreferences(user: User | null): Promise<Settings | null> {
+    if (!user?.uid) return null;
+    try {
+      const snap = await getDoc(doc(db, 'users', user.uid));
+      if (!snap.exists()) return null;
+      const data = snap.data() as { customization?: Partial<Settings> } | undefined;
+      if (!data?.customization || typeof data.customization !== 'object') {
+        return null;
+      }
+      return normalizeSettings(data.customization);
+    } catch (error) {
+      console.warn('[PreferencesSync] Skipping cloud preference load:', error);
+      return null;
+    }
+  }
+
+  static async saveUserPreferences(
+    user: User | null,
+    settings: Settings
+  ): Promise<void> {
+    if (!user?.uid || !user.emailVerified) return;
+    try {
+      const clean = stripUndefined(normalizeSettings(settings));
+      await setDoc(
+        doc(db, 'users', user.uid),
+        { customization: clean },
+        { merge: true }
+      );
+    } catch (error) {
+      console.warn('[PreferencesSync] Skipping cloud preference save:', error);
     }
   }
 }

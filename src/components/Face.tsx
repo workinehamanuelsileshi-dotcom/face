@@ -1,7 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { CommunicationState, Theme } from '../types';
 import { Eye } from './Eye';
-import { Eyebrows } from './Eyebrows';
 import { Mouth } from './Mouth';
 import { useFaceAnimationController } from '../controllers/FaceAnimationController';
 import { useFaceInteractionController } from '../controllers/FaceInteractionController';
@@ -22,7 +21,7 @@ export const Face: React.FC<FaceProps> = ({
   theme,
   speechAmplitude = 0,
   isSpeaking = false,
-  acknowledgmentNonce = 0,
+  acknowledgmentNonce: _acknowledgmentNonce = 0,
   presenterGazeBias = { x: 0, y: 0 },
   onSingleTap,
   onInterruptSpeaking,
@@ -31,7 +30,6 @@ export const Face: React.FC<FaceProps> = ({
   const faceContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [reducedMotion, setReducedMotion] = useState(false);
-  const [acknowledging, setAcknowledging] = useState(false);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -40,13 +38,6 @@ export const Face: React.FC<FaceProps> = ({
     mediaQuery.addEventListener('change', handler);
     return () => mediaQuery.removeEventListener('change', handler);
   }, []);
-
-  useEffect(() => {
-    if (acknowledgmentNonce <= 0) return;
-    setAcknowledging(true);
-    const id = setTimeout(() => setAcknowledging(false), 580);
-    return () => clearTimeout(id);
-  }, [acknowledgmentNonce]);
 
   const {
     mousePos,
@@ -187,13 +178,6 @@ export const Face: React.FC<FaceProps> = ({
                 : `transform ${Math.max(160, stateConfig.transitionMs + 40)}ms cubic-bezier(0.16, 1, 0.3, 1)`,
             }}
           >
-            <Eyebrows
-              state={state}
-              theme={theme}
-              reducedMotion={reducedMotion}
-              acknowledging={acknowledging}
-              proximity={effectiveProximity}
-            />
 
             <Eye
               side="left"

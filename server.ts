@@ -10,6 +10,11 @@ import { SceneDataValidator } from './src/engines/SceneDataValidator';
 import { SpatialIntelligenceEngine } from './src/engines/SpatialIntelligenceEngine';
 import { CompanionPersonalityEngine } from './src/engines/CompanionPersonalityEngine';
 import { EmotionContextInterpreter } from './src/engines/EmotionContextInterpreter';
+import { ExplanationEngine } from './src/engines/ExplanationEngine';
+import {
+  resolveSpeakingContext,
+  resolveVoiceIdentity,
+} from './src/profiles/CharacterProfile';
 import { CompanionDeliveryTone, CompanionEmotion, ExpressionBlend } from './src/types';
 
 dotenv.config({ quiet: true });
@@ -49,8 +54,8 @@ const CHAT_MODEL_CHAIN = [
   'gemini-3.5-flash-lite',
 ];
 const FAST_MODEL_CHAIN = [
-  'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
 ];
 const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
@@ -92,6 +97,15 @@ class ResponseFieldStreamParser {
   private escaped = false;
   private unicodeDigits = '';
   private readingUnicode = false;
+  private extractedText = '';
+
+  hasFinishedResponse(): boolean {
+    return this.finished;
+  }
+
+  getAccumulatedResponse(): string {
+    return this.extractedText;
+  }
 
   feed(chunk: string): string {
     if (this.finished || !chunk) return '';
@@ -140,19 +154,29 @@ class ResponseFieldStreamParser {
       }
       out += ch;
     }
+    this.extractedText += out;
     return out;
   }
 }
 
 const VALID_COMPANION_EMOTIONS: CompanionEmotion[] = [
   'neutral',
+  'calm',
   'happy',
+  'laughing',
   'amused',
+  'playful',
   'surprised',
+  'shocked',
   'curious',
   'thinking',
   'confused',
   'concerned',
+  'sad',
+  'crying',
+  'angry',
+  'sleepy',
+  'embarrassed',
   'excited',
   'focused',
   'listening',
@@ -169,20 +193,25 @@ const VALID_DELIVERY_TONES: CompanionDeliveryTone[] = [
   'thoughtful',
   'concerned',
   'focused',
+  'explaining',
   'casual',
   'witty',
 ];
 
-function normalizeCompanionEmotion(raw: any, fallback: CompanionEmotion = 'happy'): CompanionEmotion {
+function normalizeCompanionEmotion(raw: any, fallback: CompanionEmotion = 'neutral'): CompanionEmotion {
   const val = String(raw || '').toLowerCase().trim() as CompanionEmotion;
   return VALID_COMPANION_EMOTIONS.includes(val) ? val : fallback;
 }
 
-function normalizeDeliveryTone(raw: any, emotion: CompanionEmotion): CompanionDeliveryTone {
+function normalizeDeliveryTone(
+  raw: any,
+  emotion: CompanionEmotion,
+  isExplainer: boolean = false
+): CompanionDeliveryTone {
   const val = String(raw || '').toLowerCase().trim() as CompanionDeliveryTone;
   return VALID_DELIVERY_TONES.includes(val)
     ? val
-    : EmotionContextInterpreter.emotionToTone(emotion);
+    : EmotionContextInterpreter.emotionToTone(emotion, isExplainer);
 }
 
 /**
@@ -250,7 +279,13 @@ function parseCompanionFastOutput(
   }
 
   if (parsed && typeof parsed === 'object' && typeof parsed.response === 'string') {
-    const primary = normalizeCompanionEmotion(parsed.emotion, inferred.primary);
+    const userMood = EmotionContextInterpreter.inferUserMood(userText);
+    const rawPrimary = normalizeCompanionEmotion(parsed.emotion, inferred.primary);
+    const primary =
+      (userMood === 'frustrated' || userMood === 'serious') &&
+      ['angry', 'happy', 'laughing', 'amused', 'playful', 'excited'].includes(rawPrimary)
+        ? 'concerned'
+        : rawPrimary;
     const secondary = parsed.secondaryEmotion
       ? normalizeCompanionEmotion(parsed.secondaryEmotion, 'neutral')
       : inferred.secondary;
@@ -262,7 +297,7 @@ function parseCompanionFastOutput(
         secondary: secondary !== primary ? secondary : null,
         secondaryWeight: 0.28,
         intensity: 0.92,
-        deliveryTone: tone,
+        deliveryTone: primary === 'concerned' ? 'concerned' : tone,
       },
     };
   }
@@ -344,6 +379,52 @@ function isDailyQuotaExhaustedError(err: any): boolean {
   );
 }
 
+function isTransientUnavailableError(err: any): boolean {
+  const status = err?.status || err?.code;
+  const msg = String(err?.message || '');
+  return (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('Service Unavailable')
+  );
+}
+
+function formatAttemptStatusNote(err: any, timedOut: boolean): string {
+  if (timedOut) return 'timed out';
+  if (isDailyQuotaExhaustedError(err)) return 'daily quota reached';
+  if (isQuotaExhaustedError(err)) return 'rate limit (429)';
+  if (isTransientUnavailableError(err)) return 'temporary high demand (503)';
+  const status = err?.status || err?.code;
+  if (status === 404 || String(err?.message || '').includes('NOT_FOUND')) {
+    return 'model unavailable (404)';
+  }
+  const cleanMsg = String(err?.message || 'transient failure')
+    .replace(/\{[\s\S]*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (cleanMsg || 'transient failure').slice(0, 80);
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function recordModelFailure(model: string, err: any, timedOut: boolean): void {
   const status = err?.status || err?.code;
   const msg = String(err?.message || '');
@@ -355,56 +436,63 @@ function recordModelFailure(model: string, err: any, timedOut: boolean): void {
     modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
     return;
   }
-  // Never cool down the fallback workhorse on transient RPM 429 or 503/timeout
-  if (model === FALLBACK_CHAT_MODEL) {
-    return;
-  }
-  const hasOtherHealthyModel = FAST_MODEL_CHAIN.some(
-    (m) => m !== model && (modelCooldownUntil.get(m) || 0) <= Date.now()
+  const now = Date.now();
+  const hasOtherHealthyModel = CHAT_MODEL_CHAIN.some(
+    (m) => m !== model && (modelCooldownUntil.get(m) || 0) <= now
   );
   if (isQuotaExhaustedError(err) && hasOtherHealthyModel) {
-    modelCooldownUntil.set(model, Date.now() + 4_000);
+    modelCooldownUntil.set(model, now + 6_000);
     return;
   }
-  const isTransient =
-    status === 503 ||
-    msg.includes('503') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('high demand') ||
-    timedOut;
-  if (isTransient && hasOtherHealthyModel) {
-    modelCooldownUntil.set(model, Date.now() + 18_000);
+  if ((isTransientUnavailableError(err) || timedOut) && hasOtherHealthyModel) {
+    modelCooldownUntil.set(model, now + 20_000);
   }
 }
 
 function buildHealthyModelChain(candidateModels: string[]): string[] {
   const now = Date.now();
-  const active = candidateModels.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
-  return active.length > 0 ? active : candidateModels;
+  const unique = Array.from(new Set(candidateModels));
+  const active = unique.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
+  if (active.length > 0) return active;
+  return [...unique].sort(
+    (a, b) => (modelCooldownUntil.get(a) || 0) - (modelCooldownUntil.get(b) || 0)
+  );
 }
 
-// Resilient Gemini call helper: retries transient 503 blips cleanly and falls back across healthy Gemini models
+function buildAttemptQueue(candidateModels: string[], includeTailRetry = true): string[] {
+  const now = Date.now();
+  const unique = Array.from(new Set(candidateModels.filter(Boolean)));
+  const healthy = unique.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
+  const cooled = unique
+    .filter((m) => (modelCooldownUntil.get(m) || 0) > now)
+    .sort((a, b) => (modelCooldownUntil.get(a) || 0) - (modelCooldownUntil.get(b) || 0));
+  const ordered = [...healthy, ...cooled];
+  if (ordered.length === 0) return [];
+  return includeTailRetry ? [...ordered, ordered[0]] : ordered;
+}
+
+// Resilient Gemini call helper: switches immediately across healthy models with exponential backoff on 503/429
 async function callWithResilience<T>(
   operationName: string,
   fn: (model: string, signal: AbortSignal) => Promise<T>,
   candidateModels: string[] = CHAT_MODEL_CHAIN,
   timeoutMs: number = 35000
 ): Promise<{ result: T; modelUsed: string }> {
-  const baseModels = buildHealthyModelChain(candidateModels);
-  const modelsToTry =
-    baseModels.length > 0
-      ? [baseModels[0], baseModels[0], ...baseModels.slice(1)]
-      : [...candidateModels, candidateModels[0]];
-  if (modelsToTry.length < 3) {
-    modelsToTry.push(modelsToTry[0]);
-  }
+  const modelsToTry = buildAttemptQueue(candidateModels, true);
+  const attemptedModels = new Set<string>();
   let lastError: any;
 
   for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
     const model = modelsToTry[attempt];
-    if ((modelCooldownUntil.get(model) || 0) > Date.now() && attempt > 0) {
+    const now = Date.now();
+    const isCooled = (modelCooldownUntil.get(model) || 0) > now;
+    const hasUnattemptedHealthyLater = modelsToTry
+      .slice(attempt + 1)
+      .some((m) => !attemptedModels.has(m) && (modelCooldownUntil.get(m) || 0) <= now);
+    if (isCooled && (attemptedModels.has(model) || hasUnattemptedHealthyLater)) {
       continue;
     }
+    attemptedModels.add(model);
 
     const abortController = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -428,25 +516,33 @@ async function callWithResilience<T>(
       const timedOut = msg.includes('timed out') || msg.includes('aborted');
       const dailyQuotaHit = isDailyQuotaExhaustedError(err);
       const quotaHit = isQuotaExhaustedError(err);
+      const transient503 = isTransientUnavailableError(err);
 
-      if (quotaHit || timedOut || attempt > 0) {
+      if (quotaHit || transient503 || timedOut || attempt > 0) {
         if (!operationName.toLowerCase().includes('search')) {
           recordModelFailure(model, err, timedOut);
         }
       }
 
-      console.warn(
-        `[GeminiResilience] ${operationName} failed on ${model} (attempt ${attempt + 1}/${modelsToTry.length}): ${msg.slice(0, 140)}`
-      );
+      const hasMoreAttempts = attempt < modelsToTry.length - 1;
+      if (hasMoreAttempts) {
+        console.info(
+          `[GeminiResilience] ${operationName} switching from ${model} (attempt ${attempt + 1}/${modelsToTry.length}): ${formatAttemptStatusNote(err, timedOut)}`
+        );
+      }
 
       if (dailyQuotaHit && attempt + 1 < modelsToTry.length && modelsToTry[attempt + 1] === model) {
         attempt++;
-      } else if (dailyQuotaHit && model !== FALLBACK_CHAT_MODEL && modelsToTry.length < 4) {
+      } else if (dailyQuotaHit && model !== FALLBACK_CHAT_MODEL && !modelsToTry.includes(FALLBACK_CHAT_MODEL)) {
         modelsToTry.push(FALLBACK_CHAT_MODEL);
       }
 
       if (attempt < modelsToTry.length - 1) {
-        await new Promise((r) => setTimeout(r, quotaHit ? 650 : 400));
+        const delayMs =
+          quotaHit || transient503
+            ? Math.min(1800, Math.round(700 * Math.pow(1.75, attempt)) + Math.floor(Math.random() * 180))
+            : 400;
+        await sleepWithAbort(delayMs);
       }
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
@@ -1006,7 +1102,9 @@ function parseStructuredResponse(rawText: string | undefined, fallbackText: stri
       presentation: parsed.presentation || null,
       focusCardId: parsed.focusCardId ? String(parsed.focusCardId) : null,
       targetView: parsed.targetView ? String(parsed.targetView) : null,
-      emotion: parsed.emotion || 'idle',
+      emotion: parsed.emotion || 'neutral',
+      secondaryEmotion: parsed.secondaryEmotion || null,
+      tone: parsed.tone || null,
       sentiment: parsed.sentiment || 'neutral',
       speaking_state: parsed.speaking_state ?? true,
       suggested_action: parsed.suggested_action,
@@ -1016,14 +1114,22 @@ function parseStructuredResponse(rawText: string | undefined, fallbackText: stri
     };
   }
 
+  let safeFallbackText = cleaned;
+  if (cleaned.startsWith('{') || cleaned.startsWith('```')) {
+    const partialParser = new ResponseFieldStreamParser();
+    partialParser.feed(candidate);
+    const extracted = partialParser.getAccumulatedResponse().trim();
+    safeFallbackText = extracted || fallbackText;
+  }
+
   return {
-    response: cleaned,
+    response: safeFallbackText,
     mode: 'companion' as const,
     presentationAction: 'keep' as const,
     presentation: null,
     focusCardId: null,
     targetView: null,
-    emotion: 'idle',
+    emotion: 'neutral',
     sentiment: 'neutral',
     speaking_state: true,
     requires_confirmation: false,
@@ -1031,32 +1137,67 @@ function parseStructuredResponse(rawText: string | undefined, fallbackText: stri
 }
 
 let ttsCooldownUntil = 0;
+let lastTtsCooldownLogAt = 0;
 
-// Generate speech audio via Gemini TTS (gemini-3.8-flash-lite-tts)
+interface TtsSynthesisOutcome {
+  audioBase64: string | null;
+  statusCode: number;
+  retryAfterMs?: number;
+  voiceName: string;
+}
+
+// Generate speech audio via Gemini TTS Interactions API (gemini-3.8-flash-lite-tts on v1beta)
 async function synthesizeSpeechWav(
   text: string,
-  voiceName: string = 'Kore',
-  emotion: string = 'happy',
-  tone?: string
-): Promise<string | null> {
-  if (!ttsAi || !text.trim() || Date.now() < ttsCooldownUntil) return null;
+  requestedVoiceName?: string,
+  emotion: string = 'neutral',
+  tone?: string,
+  expressiveness: number = 70,
+  clientSignal?: AbortSignal
+): Promise<TtsSynthesisOutcome> {
+  const voiceIdentity = resolveVoiceIdentity(requestedVoiceName);
+  const selectedVoice = voiceIdentity.voiceName;
 
-  const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'];
-  const selectedVoice = validVoices.includes(voiceName) ? voiceName : 'Kore';
+  if (!ttsAi || !text.trim()) {
+    return { audioBase64: null, statusCode: 503, voiceName: selectedVoice };
+  }
+
+  if (clientSignal?.aborted) {
+    return { audioBase64: null, statusCode: 499, voiceName: selectedVoice };
+  }
+
+  const now = Date.now();
+  if (now < ttsCooldownUntil) {
+    return {
+      audioBase64: null,
+      statusCode: 429,
+      retryAfterMs: ttsCooldownUntil - now,
+      voiceName: selectedVoice,
+    };
+  }
 
   const styleByEmotion: Record<string, string> = {
+    calm: 'Serene, relaxed, warm, and evenly paced conversational companion',
     happy: 'Warm, friendly, cheerful, and naturally conversational companion',
+    laughing: 'Bright, chuckling, warmly delighted and genuinely amused delivery',
     amused: 'Lighthearted, wryly amused, warm, with subtle smiling conversational cadence',
+    playful: 'Playful, witty, lively, teasing in a friendly way with upbeat timing',
     excited: 'Upbeat, genuinely enthusiastic, bright, and energized companion',
     curious: 'Engaged, inquisitive, warm, and naturally conversational',
     surprised: 'Lively, expressive, candid, and genuinely surprised yet warm',
+    shocked: 'Startled, candid, wide-eyed amazement with brisk reactive inflection',
     thinking: 'Thoughtful, reflective, calm, and unhurried conversational pace',
     confused: 'Gentle, candid, slightly puzzled, yet friendly and inquisitive',
     concerned: 'Gentle, empathetic, grounded, supportive, and reassuring without melodrama',
-    focused: 'Clear, steady, articulate, and composed',
+    sad: 'Soft, tender, subdued empathy with caring and unhurried warmth',
+    crying: 'Quiet, deeply sympathetic, gentle, and reassuring conversational voice',
+    angry: 'Firm, intense, candid yet controlled and articulate delivery',
+    sleepy: 'Soft, cozy, gentle, unhurried late-evening conversational cadence',
+    embarrassed: 'Warm, shyly amused, slightly bashful yet friendly conversational cadence',
+    focused: 'Clear, steady, articulate, and engaging presenter',
     listening: 'Warm, attentive, and natural',
     speaking: 'Natural, expressive, relaxed human-like conversational rhythm',
-    neutral: 'Calm, pleasant, friendly, and natural',
+    neutral: 'Calm, pleasant, clear, and natural',
     idle: 'Calm, pleasant, and natural',
   };
 
@@ -1071,53 +1212,129 @@ async function synthesizeSpeechWav(
     concerned: 'with calm empathy and sincere care',
     thoughtful: 'with reflective, unhurried pacing',
     focused: 'with clear, steady articulation',
+    explaining: 'explaining clearly and engagingly step-by-step',
     casual: 'with relaxed everyday cadence',
   };
 
-  const baseStyle = styleByEmotion[emotion] || styleByEmotion.happy;
-  const mod = tone && toneSuffix[tone] ? `, ${toneSuffix[tone]}` : '';
+  const speakingCtx = resolveSpeakingContext(
+    emotion as CompanionEmotion,
+    tone as CompanionDeliveryTone
+  );
+  const ctxRule = voiceIdentity.modeProsody[speakingCtx];
+  const expr = Math.max(0, Math.min(100, Number.isFinite(expressiveness) ? expressiveness : 70));
+  const baseStyle =
+    expr <= 22
+      ? 'Composed, even, understated, clear neutral delivery'
+      : styleByEmotion[emotion] || ctxRule?.styleHint || styleByEmotion.neutral;
+  const mod = expr > 22 && tone && toneSuffix[tone] ? `, ${toneSuffix[tone]}` : '';
+  const exprMod = expr >= 78 ? ', with vivid expressive vocal dynamics' : '';
 
   const abortController = new AbortController();
-  const timeoutId = setTimeout(() => abortController.abort(), 7500);
+  let timedOut = false;
+  let clientDisconnected = false;
+
+  const onClientAbort = () => {
+    clientDisconnected = true;
+    abortController.abort();
+  };
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      return { audioBase64: null, statusCode: 499, voiceName: selectedVoice };
+    }
+    clientSignal.addEventListener('abort', onClientAbort, { once: true });
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    abortController.abort();
+  }, 11_000);
 
   try {
-    const response = await ttsAi.models.generateContent({
-      model: TTS_MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: text.slice(0, 1200),
-              speechMetadata: {
-                style: `${baseStyle}${mod}`,
+    const interaction = await ttsAi.interactions.create(
+      {
+        model: TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text: text.slice(0, 1200),
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: `${baseStyle}${mod}${exprMod}`,
               },
-            } as any,
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice: selectedVoice,
+            },
           ],
         },
-      ],
-      config: {
-        abortSignal: abortController.signal,
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: selectedVoice },
-          },
-        },
+        store: false,
       },
-    });
+      { signal: abortController.signal, maxRetries: 0 } as any
+    );
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    return base64Audio || null;
+    const base64Audio = interaction.output_audio?.data || null;
+    return {
+      audioBase64: base64Audio,
+      statusCode: base64Audio ? 200 : 503,
+      voiceName: selectedVoice,
+    };
   } catch (err: any) {
-    const msg = String(err?.message || err);
-    if (err?.status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-      ttsCooldownUntil = Date.now() + 5 * 60 * 1000;
+    if (clientDisconnected || clientSignal?.aborted) {
+      return {
+        audioBase64: null,
+        statusCode: 499,
+        voiceName: selectedVoice,
+      };
     }
-    console.warn('[TTS] Gemini TTS unavailable, client using instant Web Speech:', msg.slice(0, 120));
-    return null;
+
+    const msg = String(err?.message || err);
+    const isDailyQuota = isDailyQuotaExhaustedError(err);
+    const isQuota = isQuotaExhaustedError(err);
+    const isAbortOrTimeout =
+      timedOut || err?.name === 'AbortError' || msg.includes('AbortError') || msg.includes('aborted');
+
+    const cooldownMs = isDailyQuota
+      ? 10 * 60 * 1000
+      : isQuota
+      ? 3 * 60 * 1000
+      : isAbortOrTimeout
+      ? 60_000
+      : 30_000;
+
+    ttsCooldownUntil = Date.now() + cooldownMs;
+    if (Date.now() - lastTtsCooldownLogAt > 30_000) {
+      lastTtsCooldownLogAt = Date.now();
+      console.info(
+        `[TTS] Switching to consistent browser fallback for ${Math.round(cooldownMs / 1000)}s (${
+          isDailyQuota
+            ? 'daily quota reached'
+            : isQuota
+            ? 'rate limit reached'
+            : isAbortOrTimeout
+            ? 'upstream timeout'
+            : 'service unavailable'
+        }).`
+      );
+    }
+
+    return {
+      audioBase64: null,
+      statusCode: isQuota ? 429 : 503,
+      retryAfterMs: cooldownMs,
+      voiceName: selectedVoice,
+    };
   } finally {
     clearTimeout(timeoutId);
+    if (clientSignal) {
+      clientSignal.removeEventListener('abort', onClientAbort);
+    }
   }
 }
 
@@ -1437,7 +1654,7 @@ app.post('/api/assistant/message', async (req, res) => {
       messages,
       userContext,
       includeAudio = false,
-      voiceName = 'Kore',
+      voiceName,
       attachment = null,
       intentHint = null,
       presentationContext = null,
@@ -1445,6 +1662,7 @@ app.post('/api/assistant/message', async (req, res) => {
       explanationDepth = 'standard',
       personalityContext = null,
     } = req.body;
+    const resolvedVoiceName = resolveVoiceIdentity(voiceName).voiceName;
     if (!ai) {
       return res.status(500).json({ error: 'Gemini API key is not configured on the server.' });
     }
@@ -1470,7 +1688,7 @@ You automatically transition between two experiences:
 
 1. "companion" MODE (Close-Up 3D Face):
    - Use ONLY for greetings, casual dialogue, jokes, personal check-ins, and explicit close/dismissal commands.
-   - Set "mode": "companion" and "presentation": null. Keep spoken reply natural, varied, and human-like (1–3 sentences, zero clichés), and set "emotion" accurately from ["neutral","happy","amused","surprised","curious","confused","concerned","excited","focused"].
+   - Set "mode": "companion" and "presentation": null. Keep spoken reply natural, varied, and engaging (1–3 sentences, zero clichés), and set "emotion" accurately from ["neutral","calm","happy","laughing","amused","playful","surprised","shocked","curious","thinking","confused","concerned","sad","crying","angry","sleepy","embarrassed","excited","focused"].
 
 2. "intelligence" MODE (Full-Body Pulled-Back 3D Presenter):
    - Use whenever structured visual presentation helps, INCLUDING the INTELLIGENT EXPLAINER ("layoutType": "explainer", "activeView": "explainer"), News ("news"), Data ("data"), Comparison ("comparison"), or Research ("research").
@@ -1581,7 +1799,7 @@ Saved Memories: ${JSON.stringify(userContext?.memories || [])}`;
     ) {
       const fastPrompt = `${personalityDirectives}
 Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key:
-{"response":"Natural 1-3 sentence spoken reply without markdown.","emotion":"neutral|happy|amused|surprised|curious|confused|concerned|excited|focused","secondaryEmotion":"optional emotion or null","tone":"warm|playful|curious|amused|excited|surprised|thoughtful|concerned|focused|casual|witty"}`;
+{"response":"Natural 1-3 sentence spoken reply without markdown.","emotion":"neutral|calm|happy|laughing|amused|playful|surprised|shocked|curious|thinking|confused|concerned|sad|crying|angry|sleepy|embarrassed|excited|focused","secondaryEmotion":"optional emotion or null","tone":"warm|playful|curious|amused|excited|surprised|thoughtful|concerned|focused|casual|witty"}`;
       const { result: fastResp, modelUsed } = await callWithResilience(
         'fastCompanionMessage',
         (model, abortSignal) =>
@@ -1602,12 +1820,13 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
       const responseText = parsedFast.response || "I'm right here — what's on your mind?";
       let audioBase64: string | null = null;
       if (includeAudio) {
-        audioBase64 = await synthesizeSpeechWav(
+        const ttsOutcome = await synthesizeSpeechWav(
           responseText,
-          voiceName,
+          resolvedVoiceName,
           parsedFast.cue.primary,
           parsedFast.cue.deliveryTone
         );
+        audioBase64 = ttsOutcome.audioBase64;
       }
 
       return res.json({
@@ -1910,7 +2129,13 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
     // Optional inline TTS generation so voice replies immediately
     let audioBase64: string | null = null;
     if (includeAudio && parsed.response) {
-      audioBase64 = await synthesizeSpeechWav(parsed.response, voiceName, parsed.emotion);
+      const ttsOutcome = await synthesizeSpeechWav(
+        parsed.response,
+        resolvedVoiceName,
+        parsed.emotion,
+        (parsed as any).tone || undefined
+      );
+      audioBase64 = ttsOutcome.audioBase64;
     }
 
     console.log(
@@ -2016,9 +2241,9 @@ app.post('/api/assistant/stream', async (req, res) => {
       sentenceBuf: { text: string; count: number }
     ) => {
       sentenceBuf.text += textDelta;
-      // Split at natural sentence boundaries as soon as >= 16 chars accumulate
+      // Split cleanly at natural sentence boundaries including quotes/closing parens
       let match: RegExpMatchArray | null;
-      while ((match = sentenceBuf.text.match(/^([\s\S]{16,}?[.!?])(?:\s+|$)/))) {
+      while ((match = sentenceBuf.text.match(/^([\s\S]{14,}?[.!?]+["'”’)\]]*)(?=\s+|$)/))) {
         const sentence = match[1].trim();
         sentenceBuf.text = sentenceBuf.text.slice(match[0].length);
         if (sentence) {
@@ -2028,6 +2253,7 @@ app.post('/api/assistant/stream', async (req, res) => {
             userText: lastMessage,
             assistantText: sentence,
             isSpeaking: true,
+            isExplainer: isExplainerTurn,
           });
           emit({
             type: 'sentence_ready',
@@ -2055,7 +2281,7 @@ app.post('/api/assistant/stream', async (req, res) => {
       emit({ type: 'ack', tier: 'fast-companion', elapsedMs: Date.now() - startedAt });
       const fastPrompt = `${personalityDirectives}
 Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key so speech begins immediately:
-{"response":"Natural 1-3 sentence spoken reply without markdown.","emotion":"neutral|happy|amused|surprised|curious|confused|concerned|excited|focused","secondaryEmotion":"optional emotion or null","tone":"warm|playful|curious|amused|excited|surprised|thoughtful|concerned|focused|casual|witty"}`;
+{"response":"Natural 1-3 sentence spoken reply without markdown.","emotion":"neutral|calm|happy|laughing|amused|playful|surprised|shocked|curious|thinking|confused|concerned|sad|crying|angry|sleepy|embarrassed|excited|focused","secondaryEmotion":"optional emotion or null","tone":"warm|playful|curious|amused|excited|surprised|thoughtful|concerned|focused|casual|witty"}`;
 
       const sentenceBuf = { text: '', count: 0 };
       let rawFastText = '';
@@ -2063,23 +2289,28 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
       let modelUsed = FAST_MODEL_CHAIN[0];
       let lastFastErr: any = null;
 
-      const fastCandidates = buildHealthyModelChain(FAST_MODEL_CHAIN);
-      const fastAttempts =
-        fastCandidates.length > 1
-          ? fastCandidates
-          : [fastCandidates[0] || FAST_MODEL_CHAIN[0], FALLBACK_CHAT_MODEL];
+      const fastAttempts = buildAttemptQueue(FAST_MODEL_CHAIN, true);
+      const attemptedFastModels = new Set<string>();
 
       let prevFastTimedOut = false;
 
       for (let i = 0; i < fastAttempts.length; i++) {
         const candidate = fastAttempts[i];
         if (clientClosed || abortController.signal.aborted) break;
-        if ((modelCooldownUntil.get(candidate) || 0) > Date.now() && i > 0) continue;
+        const now = Date.now();
+        const isCooled = (modelCooldownUntil.get(candidate) || 0) > now;
+        const hasUnattemptedHealthyLater = fastAttempts
+          .slice(i + 1)
+          .some((m) => !attemptedFastModels.has(m) && (modelCooldownUntil.get(m) || 0) <= now);
+        if (isCooled && (attemptedFastModels.has(candidate) || hasUnattemptedHealthyLater)) {
+          continue;
+        }
+        attemptedFastModels.add(candidate);
 
         const innerAbort = new AbortController();
-        const initialWaitMs = 9000;
-        const chunkStallMs = 6000;
-        const maxAttemptMs = 17000;
+        const initialWaitMs = 14000;
+        const chunkStallMs = 10000;
+        const maxAttemptMs = 24000;
         let stallTimer: ReturnType<typeof setTimeout> | undefined;
         const armStallTimer = (ms: number) => {
           if (stallTimer !== undefined) clearTimeout(stallTimer);
@@ -2101,6 +2332,7 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
               config: {
                 abortSignal: innerAbort.signal,
                 systemInstruction: fastPrompt,
+                responseMimeType: 'application/json',
                 ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
               },
             });
@@ -2122,6 +2354,7 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
               config: {
                 abortSignal: innerAbort.signal,
                 systemInstruction: fastPrompt,
+                responseMimeType: 'application/json',
                 ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
               },
             });
@@ -2160,13 +2393,24 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
           prevFastTimedOut = timedOut;
           const dailyQuotaHit = isDailyQuotaExhaustedError(err);
           const quotaHit = isQuotaExhaustedError(err);
+          const transient503 = isTransientUnavailableError(err);
           recordModelFailure(candidate, err, timedOut);
-          console.warn(`[StreamFast] ${candidate} failed:`, msg.slice(0, 140));
+          if (i < fastAttempts.length - 1) {
+            console.info(
+              `[StreamFast] ${candidate} retrying on fallback (${formatAttemptStatusNote(err, timedOut)})`
+            );
+          }
           rawFastText = '';
           if (dailyQuotaHit && candidate !== FALLBACK_CHAT_MODEL && !fastAttempts.includes(FALLBACK_CHAT_MODEL)) {
             fastAttempts.push(FALLBACK_CHAT_MODEL);
           }
-          await new Promise((r) => setTimeout(r, quotaHit ? 650 : 250));
+          if (i < fastAttempts.length - 1) {
+            const delayMs =
+              quotaHit || transient503
+                ? Math.min(1600, Math.round(650 * Math.pow(1.7, i)) + Math.floor(Math.random() * 150))
+                : 300;
+            await sleepWithAbort(delayMs, abortController.signal);
+          }
         }
       }
 
@@ -2318,7 +2562,8 @@ Return ONLY raw valid JSON (no markdown fences) with "response" as the FIRST key
 
     emit({ type: 'status', phase: 'composing', message: 'Preparing response' });
 
-    const streamInstruction = `You are FACE AI, a 3D robotic presenter with an Intelligent Visual Explainer & Spatial Research Stage.
+    const streamInstruction = `You are FACE AI, a 3D companion and presenter with an Intelligent Visual Explainer & Spatial Research Stage.
+${personalityDirectives}
 Return ONLY raw valid JSON (no markdown fences, no commentary). Put "response" as the FIRST JSON key.
 If Intent Hint has "recommendedMode": "intelligence" or Explainer Active is true, ALWAYS output "mode": "intelligence" and populate "presentation" (mark ungrounded figures "estimate").
 Never fabricate URLs or example.com links; if [SOURCES] is empty, leave "sources": [] and omit "url"/"imageUrl".
@@ -2346,6 +2591,9 @@ Intent Hint: ${JSON.stringify(clientIntent || {})}
 Return valid JSON:
 {
   "response": "${isExplainerTurn && effectiveDepth === 'deep' ? '6-10 clear, structured teaching sentences synchronized with cards and 3D stages.' : isExplainerTurn ? '4-6 clear pedagogical presenter sentences aligned sentence-by-sentence with visual cards.' : 'Crisp 2-4 sentence spoken presenter reply aligned sentence-by-sentence with the visual cards.'}",
+  "emotion": "${isExplainerTurn ? 'focused|curious|excited|concerned|playful|surprised|happy|calm|neutral' : 'focused|neutral|calm|happy|laughing|amused|playful|surprised|shocked|curious|thinking|confused|concerned|sad|embarrassed|excited'}",
+  "secondaryEmotion": "optional secondary emotion or null",
+  "tone": "${isExplainerTurn ? 'explaining|curious|excited|concerned|thoughtful|warm' : 'explaining|warm|playful|curious|amused|excited|surprised|thoughtful|concerned|focused|casual'}",
   "mode": "companion | intelligence",
   "presentationAction": "open | update | close | focus_card | switch_view | keep",
   "targetView": "explainer | overview | news | statistics | comparison | timeline | diagram | map | sources",
@@ -2404,13 +2652,12 @@ Return valid JSON:
 }
 Choose "spatialScene.templateId" from the allowlist matching the subject (use "electric_vehicle" with ev_battery/ev_inverter/ev_motor/ev_drivetrain for electric cars, "solar_system_gravity"/"pendulum_mechanics"/"wave_interference" for physics, "harmonic_surface" for math, "neural_pipeline" for computing/AI, "molecular_helix" for biology/DNA). Only include real grounded entities/relations in "knowledgeGraph", linking matching 3D components via "associatedObjectId".`;
 
-    const streamChain = buildHealthyModelChain(FAST_MODEL_CHAIN);
-    const streamAttempts =
-      streamChain.length > 1
-        ? streamChain
-        : [streamChain[0] || FAST_MODEL_CHAIN[0], FALLBACK_CHAT_MODEL];
+    const streamAttempts = buildAttemptQueue(FAST_MODEL_CHAIN, true);
+    const attemptedIntelModels = new Set<string>();
     let rawAccumulated = '';
-    let streamedModel = streamAttempts[0];
+    let bestPartialRaw = '';
+    let streamedResponseText = '';
+    let streamedModel = streamAttempts[0] || PRIMARY_CHAT_MODEL;
     let lastIntelErr: any = null;
     const sentenceBuf = { text: '', count: 0 };
     let emittedTextFromStream = false;
@@ -2424,12 +2671,20 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
     for (let i = 0; i < streamAttempts.length; i++) {
       const candidate = streamAttempts[i];
       if (clientClosed || abortController.signal.aborted) break;
-      if ((modelCooldownUntil.get(candidate) || 0) > Date.now() && streamAttempts.length > 1 && i > 0) continue;
+      const now = Date.now();
+      const isCooled = (modelCooldownUntil.get(candidate) || 0) > now;
+      const hasUnattemptedHealthyLater = streamAttempts
+        .slice(i + 1)
+        .some((m) => !attemptedIntelModels.has(m) && (modelCooldownUntil.get(m) || 0) <= now);
+      if (isCooled && (attemptedIntelModels.has(candidate) || hasUnattemptedHealthyLater)) {
+        continue;
+      }
+      attemptedIntelModels.add(candidate);
 
       const innerAbort = new AbortController();
-      const initialWaitMs = isExplainerTurn ? 15000 : 12000;
-      const chunkStallMs = 10000;
-      const maxAttemptMs = isExplainerTurn ? 28000 : 24000;
+      const initialWaitMs = isExplainerTurn ? 28000 : 24000;
+      const chunkStallMs = isExplainerTurn ? 22000 : 18000;
+      const maxAttemptMs = isExplainerTurn ? 55000 : 42000;
       let stallTimer: ReturnType<typeof setTimeout> | undefined;
       const armStallTimer = (ms: number) => {
         if (stallTimer !== undefined) clearTimeout(stallTimer);
@@ -2441,7 +2696,7 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
       abortController.signal.addEventListener('abort', onOuterAbort);
       const attemptParser = new ResponseFieldStreamParser();
       const allowStreamEmit = !emittedTextFromStream;
-      const useUnary = i > 0 && prevIntelTimedOut;
+      const useUnary = i > 0 && (prevIntelTimedOut || i === streamAttempts.length - 1);
 
       try {
         if (needsTools) {
@@ -2502,6 +2757,7 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
             config: {
               abortSignal: innerAbort.signal,
               systemInstruction: streamInstruction,
+              responseMimeType: 'application/json',
               maxOutputTokens: isExplainerTurn ? 6144 : 2560,
               ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
             },
@@ -2515,6 +2771,7 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
             config: {
               abortSignal: innerAbort.signal,
               systemInstruction: streamInstruction,
+              responseMimeType: 'application/json',
               maxOutputTokens: isExplainerTurn ? 6144 : 2560,
               ...(candidate.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
             },
@@ -2525,9 +2782,13 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
             const cText = chunk.text || '';
             if (cText) {
               rawAccumulated += cText;
+              if (rawAccumulated.length > bestPartialRaw.length) {
+                bestPartialRaw = rawAccumulated;
+              }
               const respDelta = attemptParser.feed(cText);
               if (respDelta && allowStreamEmit) {
                 emittedTextFromStream = true;
+                streamedResponseText += respDelta;
                 emit({ type: 'text_delta', delta: respDelta, elapsedMs: Date.now() - startedAt });
                 emitSentencesFrom(respDelta, sentenceBuf);
               }
@@ -2540,6 +2801,46 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
         clearTimeout(hardCapTimer);
         abortController.signal.removeEventListener('abort', onOuterAbort);
         if (rawAccumulated.trim()) {
+          const check = parseStructuredResponse(rawAccumulated, '');
+          const isValidJsonObj = (() => {
+            const cleaned = rawAccumulated.trim();
+            const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+            const candidateJson = fence ? fence[1].trim() : cleaned;
+            try {
+              const obj = JSON.parse(candidateJson);
+              return Boolean(obj && typeof obj === 'object' && typeof obj.response === 'string');
+            } catch {
+              const fb = cleaned.indexOf('{');
+              const lb = cleaned.lastIndexOf('}');
+              if (fb !== -1 && lb > fb) {
+                try {
+                  const obj = JSON.parse(cleaned.slice(fb, lb + 1));
+                  return Boolean(obj && typeof obj === 'object' && typeof obj.response === 'string');
+                } catch {
+                  return false;
+                }
+              }
+              return false;
+            }
+          })();
+          const responseTooShort =
+            (check.response || '').trim().length < (isExplainerTurn ? 45 : 4);
+          if ((!isValidJsonObj || responseTooShort) && i < streamAttempts.length - 1) {
+            console.info(
+              `[StreamIntel] ${candidate} returned incomplete output (len=${rawAccumulated.length}, validJson=${isValidJsonObj}, resp=${JSON.stringify((check.response || '').slice(0, 40))}); retrying fallback.`
+            );
+            if (rawAccumulated.length > bestPartialRaw.length) {
+              bestPartialRaw = rawAccumulated;
+            }
+            rawAccumulated = '';
+            if (sentenceBuf.count === 0) {
+              sentenceBuf.text = '';
+              streamedResponseText = '';
+              emittedTextFromStream = false;
+            }
+            prevIntelTimedOut = true;
+            continue;
+          }
           modelCooldownUntil.delete(candidate);
           break;
         }
@@ -2549,6 +2850,9 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
         abortController.signal.removeEventListener('abort', onOuterAbort);
         if (clientClosed || abortController.signal.aborted) break;
 
+        if (rawAccumulated.length > bestPartialRaw.length) {
+          bestPartialRaw = rawAccumulated;
+        }
         if (!lastIntelErr || !isDailyQuotaExhaustedError(err)) {
           lastIntelErr = err;
         }
@@ -2557,14 +2861,38 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
         prevIntelTimedOut = timedOut;
         const dailyQuotaHit = isDailyQuotaExhaustedError(err);
         const quotaHit = isQuotaExhaustedError(err);
+        const transient503 = isTransientUnavailableError(err);
         recordModelFailure(candidate, err, timedOut);
-        console.warn(`[StreamIntel] ${candidate} failed:`, msg.slice(0, 140));
+        if (i < streamAttempts.length - 1) {
+          console.info(
+            `[StreamIntel] ${candidate} retrying on fallback (${formatAttemptStatusNote(err, timedOut)})`
+          );
+        }
         rawAccumulated = '';
+        if (sentenceBuf.count === 0) {
+          sentenceBuf.text = '';
+          streamedResponseText = '';
+          emittedTextFromStream = false;
+        }
         if (dailyQuotaHit && candidate !== FALLBACK_CHAT_MODEL && !streamAttempts.includes(FALLBACK_CHAT_MODEL)) {
           streamAttempts.push(FALLBACK_CHAT_MODEL);
         }
-        await new Promise((r) => setTimeout(r, quotaHit ? 900 : 250));
+        if (i < streamAttempts.length - 1) {
+          const delayMs =
+            quotaHit || transient503
+              ? Math.min(1800, Math.round(700 * Math.pow(1.75, i)) + Math.floor(Math.random() * 180))
+              : 300;
+          await sleepWithAbort(delayMs, abortController.signal);
+        }
       }
+    }
+
+    if (
+      !rawAccumulated.trim() &&
+      (sentenceBuf.count > 0 || streamedResponseText.trim().length >= 25)
+    ) {
+      console.info('[StreamIntel] Salvaging already-streamed spoken response after tail JSON stall.');
+      rawAccumulated = bestPartialRaw;
     }
 
     if (!rawAccumulated.trim() && lastIntelErr && !clientClosed) {
@@ -2581,23 +2909,115 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
 
     const parsed = parseStructuredResponse(
       rawAccumulated,
-      "I'm right here with you! Could you clarify what you'd like to explore?"
+      streamedResponseText.trim() ||
+        "I'm right here with you! Could you clarify what you'd like to explore?"
     );
+    if (
+      streamedResponseText.trim().length > (parsed.response || '').trim().length &&
+      emittedTextFromStream
+    ) {
+      parsed.response = streamedResponseText.trim();
+    }
     if (parsed.presentation && parsed.mode !== 'intelligence') {
       parsed.mode = 'intelligence';
     }
 
-    if (sentenceBuf.text.trim()) {
-      emit({
-        type: 'sentence_ready',
-        sentence: sentenceBuf.text.trim(),
-        index: sentenceBuf.count++,
-        elapsedMs: Date.now() - startedAt,
-      });
-    } else if (sentenceBuf.count === 0 && parsed.response) {
-      // Fallback if response field arrived via non-streaming tool loop
+    const interpretedBaseCue = EmotionContextInterpreter.interpret({
+      faceState: 'speaking',
+      userText: lastMessage,
+      assistantText: parsed.response,
+      isSpeaking: true,
+      isExplainer: isExplainerTurn || parsed.mode === 'intelligence',
+    });
+    const resolvedEmotion =
+      parsed.emotion && parsed.emotion !== 'idle' && parsed.emotion !== 'neutral'
+        ? normalizeCompanionEmotion(parsed.emotion, interpretedBaseCue.primary)
+        : interpretedBaseCue.primary;
+    const resolvedSecondary = (parsed as any).secondaryEmotion
+      ? normalizeCompanionEmotion((parsed as any).secondaryEmotion, 'neutral')
+      : interpretedBaseCue.secondary;
+    const resolvedTone = normalizeDeliveryTone(
+      (parsed as any).tone,
+      resolvedEmotion,
+      isExplainerTurn || parsed.mode === 'intelligence'
+    );
+    const finalPathBCue: ExpressionBlend = {
+      primary: resolvedEmotion,
+      secondary: resolvedSecondary !== resolvedEmotion ? resolvedSecondary : null,
+      secondaryWeight: interpretedBaseCue.secondaryWeight ?? 0.25,
+      intensity: interpretedBaseCue.intensity ?? 0.92,
+      deliveryTone: resolvedTone,
+    };
+
+    emit({
+      type: 'companion_cue',
+      cue: finalPathBCue,
+      elapsedMs: Date.now() - startedAt,
+    });
+
+    const canonicalSentences = ExplanationEngine.splitIntoSpokenSentences(parsed.response || '');
+    if (!emittedTextFromStream && parsed.response) {
+      // Non-streaming fallback (e.g. tool loop or unary retry): stream delta & split every sentence in order
       emit({ type: 'text_delta', delta: parsed.response, elapsedMs: Date.now() - startedAt });
-      emit({ type: 'sentence_ready', sentence: parsed.response, index: 0, elapsedMs: Date.now() - startedAt });
+      for (const sentence of canonicalSentences) {
+        const sentenceCue = EmotionContextInterpreter.interpret({
+          faceState: 'speaking',
+          userText: lastMessage,
+          assistantText: sentence,
+          isSpeaking: true,
+          isExplainer: isExplainerTurn || parsed.mode === 'intelligence',
+          serverCue: finalPathBCue,
+        });
+        emit({
+          type: 'sentence_ready',
+          sentence,
+          index: sentenceBuf.count++,
+          companionCue: sentenceCue,
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+    } else {
+      if (sentenceBuf.text.trim()) {
+        const tailText = sentenceBuf.text.trim();
+        sentenceBuf.text = '';
+        const tailCue = EmotionContextInterpreter.interpret({
+          faceState: 'speaking',
+          userText: lastMessage,
+          assistantText: tailText,
+          isSpeaking: true,
+          isExplainer: isExplainerTurn || parsed.mode === 'intelligence',
+          serverCue: finalPathBCue,
+        });
+        emit({
+          type: 'sentence_ready',
+          sentence: tailText,
+          index: sentenceBuf.count++,
+          companionCue: tailCue,
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+
+      // Guarantee no trailing sentences are dropped if streaming switched mid-attempt or had buffered remainder
+      if (canonicalSentences.length > sentenceBuf.count) {
+        for (let sIdx = sentenceBuf.count; sIdx < canonicalSentences.length; sIdx++) {
+          const extraSentence = canonicalSentences[sIdx];
+          const extraCue = EmotionContextInterpreter.interpret({
+            faceState: 'speaking',
+            userText: lastMessage,
+            assistantText: extraSentence,
+            isSpeaking: true,
+            isExplainer: isExplainerTurn || parsed.mode === 'intelligence',
+            serverCue: finalPathBCue,
+          });
+          emit({
+            type: 'sentence_ready',
+            sentence: extraSentence,
+            index: sentenceBuf.count++,
+            companionCue: extraCue,
+            elapsedMs: Date.now() - startedAt,
+          });
+        }
+      }
     }
 
     const sanitizedPresentation =
@@ -2645,6 +3065,10 @@ Choose "spatialScene.templateId" from the allowlist matching the subject (use "e
     emit({
       type: 'done',
       ...parsed,
+      emotion: finalPathBCue.primary,
+      secondaryEmotion: finalPathBCue.secondary || null,
+      deliveryTone: finalPathBCue.deliveryTone || 'explaining',
+      companionCue: finalPathBCue,
       presentation: sanitizedPresentation,
       modelUsed: streamedModel,
       latencyMs: Date.now() - startedAt,
@@ -2703,10 +3127,24 @@ app.post('/api/assistant/session-summary', async (req, res) => {
   }
 });
 
-// Dedicated Gemini TTS endpoint for natural human-like speech output
+// Dedicated Gemini TTS endpoint for natural consistent character speech output
 app.post('/api/assistant/speak', async (req, res) => {
+  const reqAbortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableFinished && !res.writableEnded) {
+      reqAbortController.abort();
+    }
+  };
+  res.on('close', onClose);
+
   try {
-    const { text, voiceName = 'Kore', emotion = 'happy', tone } = req.body || {};
+    const {
+      text,
+      voiceName,
+      emotion = 'neutral',
+      tone,
+      expressiveness = 70,
+    } = req.body || {};
     if (!ai) {
       return res.status(500).json({ error: 'Gemini API key not configured.' });
     }
@@ -2714,14 +3152,39 @@ app.post('/api/assistant/speak', async (req, res) => {
       return res.status(400).json({ error: 'Text is required for speech synthesis.' });
     }
 
-    const audioBase64 = await synthesizeSpeechWav(text, voiceName, emotion, tone);
-    if (!audioBase64) {
-      return res.status(503).json({ error: 'Gemini TTS temporarily unavailable.' });
+    const ttsOutcome = await synthesizeSpeechWav(
+      text,
+      voiceName,
+      emotion,
+      tone,
+      Number(expressiveness),
+      reqAbortController.signal
+    );
+    if (res.writableEnded || reqAbortController.signal.aborted) {
+      return;
     }
-    res.json({ audioBase64, mimeType: 'audio/wav', voiceName });
+    if (!ttsOutcome.audioBase64) {
+      return res.status(ttsOutcome.statusCode === 429 ? 429 : 503).json({
+        error:
+          ttsOutcome.statusCode === 429
+            ? 'Gemini TTS quota cooldown active.'
+            : 'Gemini TTS temporarily unavailable.',
+        retryAfterMs: ttsOutcome.retryAfterMs || 60_000,
+        voiceName: ttsOutcome.voiceName,
+      });
+    }
+    res.json({
+      audioBase64: ttsOutcome.audioBase64,
+      mimeType: 'audio/wav',
+      voiceName: ttsOutcome.voiceName,
+    });
   } catch (err: any) {
-    console.error('[TTS] Endpoint error:', err);
-    res.status(500).json({ error: err?.message || 'TTS generation failed.' });
+    if (!res.writableEnded) {
+      console.error('[TTS] Endpoint error:', err);
+      res.status(500).json({ error: err?.message || 'TTS generation failed.' });
+    }
+  } finally {
+    res.off('close', onClose);
   }
 });
 
@@ -2738,8 +3201,9 @@ app.post('/api/assistant/transcribe', async (req, res) => {
 
     let transcriptText = '';
 
-    // Try dedicated transcription model first, fall back cleanly with tight 6s timeout
-    for (const model of [TRANSCRIBE_MODEL, 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']) {
+    // Try dedicated transcription model first, fall back cleanly across healthy chat models
+    const transcribeModels = buildAttemptQueue([TRANSCRIBE_MODEL, ...FAST_MODEL_CHAIN], false);
+    for (const model of transcribeModels) {
       const abortController = new AbortController();
       const timeoutId = setTimeout(() => abortController.abort(), 6000);
       try {
@@ -2771,7 +3235,9 @@ app.post('/api/assistant/transcribe', async (req, res) => {
           break;
         }
       } catch (err: any) {
-        console.warn(`[Transcribe] ${model} failed:`, err?.message || err);
+        const msg = String(err?.message || err);
+        const timedOut = msg.includes('timed out') || msg.includes('aborted');
+        console.info(`[Transcribe] ${model} fallback (${formatAttemptStatusNote(err, timedOut)})`);
       } finally {
         clearTimeout(timeoutId);
       }

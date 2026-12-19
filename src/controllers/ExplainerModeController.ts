@@ -10,6 +10,8 @@ import { ExplanationEngine } from '../engines/ExplanationEngine';
 import { useExplanationDepthController } from './ExplanationDepthController';
 import { useExplanationContextManager } from './ExplanationContextManager';
 
+import type { SpeechCueOptions } from './VoiceInteractionController';
+
 interface UseExplainerModeOptions {
   activePresentation: PresentationPayload | null;
   isSpeaking: boolean;
@@ -18,9 +20,13 @@ interface UseExplainerModeOptions {
   setIsPausedForReading: (paused: boolean) => void;
   beginSpeechStream: (
     onAllEnded?: () => void,
-    onSentenceStart?: (index: number, sentence: string) => void
+    onSentenceStart?: (index: number, sentence: string, cue?: SpeechCueOptions) => void
   ) => number;
-  enqueueSpeechSentence: (sentence: string, genId: number) => void;
+  enqueueSpeechSentence: (
+    sentence: string,
+    genId: number,
+    cue?: SpeechCueOptions
+  ) => void;
   finishSpeechStream: (genId: number) => void;
   stopSpeaking: (fromInterrupt?: boolean) => void;
   onSentenceStartSync: (index: number) => void;
@@ -114,7 +120,12 @@ export function useExplainerModeController({
       }
     );
 
-    fallbackSummary.forEach((s) => enqueueSpeechSentence(s, genId));
+    fallbackSummary.forEach((s) =>
+      enqueueSpeechSentence(s, genId, {
+        emotion: 'focused',
+        tone: 'explaining',
+      })
+    );
     finishSpeechStream(genId);
   }, [
     activePresentation?.summary,
@@ -130,10 +141,16 @@ export function useExplainerModeController({
   const togglePauseOrResume = useCallback(() => {
     if (isSpeaking) {
       pauseExplanation();
-    } else if (isPausedForReading) {
+    } else if (isPausedForReading || contextMgr.speechProgress.pausedAtIndex !== null) {
       resumeExplanation();
     }
-  }, [isPausedForReading, isSpeaking, pauseExplanation, resumeExplanation]);
+  }, [
+    contextMgr.speechProgress.pausedAtIndex,
+    isPausedForReading,
+    isSpeaking,
+    pauseExplanation,
+    resumeExplanation,
+  ]);
 
   const attachDocument = useCallback(
     (attachment: AttachmentPayload | null) => {
@@ -158,9 +175,13 @@ export function useExplainerModeController({
     pendingAttachment: contextMgr.pendingAttachment,
     attachDocument,
     recordSpokenResponse: contextMgr.recordSpokenResponse,
+    syncStreamedResponse: contextMgr.syncStreamedResponse,
+    registerStreamedSentence: contextMgr.registerStreamedSentence,
     markSentenceStarted: contextMgr.markSentenceStarted,
     pauseExplanation,
+    preserveInterruptionBookmark: contextMgr.preserveInterruptionBookmark,
     resumeExplanation,
+    clearSpeechBookmark: contextMgr.clearSpeechBookmark,
     togglePauseOrResume,
     speechProgress: contextMgr.speechProgress,
     resetContext: contextMgr.resetContext,

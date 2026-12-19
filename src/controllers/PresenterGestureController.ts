@@ -77,16 +77,16 @@ export class PresenterGestureController {
 
     // Relaxed neutral baseline pose (Companion mode, Listening, Paused, Resting)
     const restSway = reducedMotion ? 0 : Math.sin(elapsed * 1.05) * 0.012;
-    let leftShoulderX = -0.02 + restSway;
-    let leftShoulderZ = 0.16 + breathPhase * 0.008;
-    let leftElbowX = -0.17;
+    let leftShoulderX = -0.04 + restSway;
+    let leftShoulderZ = -0.24 - breathPhase * 0.008;
+    let leftElbowX = -0.15;
     let leftWristX = -0.04;
     let leftWristZ = 0.06;
     let leftWristY = 0.05;
 
-    let rightShoulderX = -0.02 - restSway;
-    let rightShoulderZ = -0.16 - breathPhase * 0.008;
-    let rightElbowX = -0.17;
+    let rightShoulderX = -0.04 - restSway;
+    let rightShoulderZ = 0.24 + breathPhase * 0.008;
+    let rightElbowX = -0.15;
     let rightWristX = -0.04;
     let rightWristZ = -0.06;
     let rightWristY = -0.05;
@@ -94,70 +94,65 @@ export class PresenterGestureController {
     if (mode === 'intelligence') {
       if (presenterPosture === 'paused') {
         leftShoulderX = -0.04;
-        leftShoulderZ = 0.14;
-        leftElbowX = -0.22;
+        leftShoulderZ = -0.22;
+        leftElbowX = -0.2;
         rightShoulderX = -0.04;
-        rightShoulderZ = -0.14;
-        rightElbowX = -0.22;
+        rightShoulderZ = 0.22;
+        rightElbowX = -0.2;
       } else if (presenterPosture === 'listening' || faceState === 'listening') {
         leftShoulderX = 0.03;
-        leftShoulderZ = 0.15;
-        leftElbowX = -0.24;
+        leftShoulderZ = -0.22;
+        leftElbowX = -0.22;
         rightShoulderX = 0.03;
-        rightShoulderZ = -0.15;
-        rightElbowX = -0.24;
+        rightShoulderZ = 0.22;
+        rightElbowX = -0.22;
       } else {
         const beat = envelope.beatIntensity;
         const isCompareSplit = envelope.style === 'compare_split';
         const isDataIndicate = envelope.style === 'data_indicate';
 
         if (isCompareSplit) {
-          // Balanced bilateral comparison framing, accentuating active side
           const leftWeight = envelope.activeSide === 'left' ? 0.55 + beat * 0.45 : 0.25 + beat * 0.25;
           const rightWeight = envelope.activeSide === 'right' ? 0.55 + beat * 0.45 : 0.25 + beat * 0.25;
 
-          leftShoulderX = -0.12 - leftWeight * 0.24;
-          leftShoulderZ = 0.19 + leftWeight * 0.14;
+          leftShoulderX = -0.14 - leftWeight * 0.24;
+          leftShoulderZ = -(0.26 + leftWeight * 0.14);
           leftElbowX = -0.34 - leftWeight * 0.44;
           leftWristX = 0.14 * leftWeight;
           leftWristY = 0.42 * leftWeight;
-          leftWristZ = 0.16 * leftWeight;
+          leftWristZ = -0.14 * leftWeight;
 
-          rightShoulderX = -0.12 - rightWeight * 0.24;
-          rightShoulderZ = -0.19 - rightWeight * 0.14;
+          rightShoulderX = -0.14 - rightWeight * 0.24;
+          rightShoulderZ = 0.26 + rightWeight * 0.14;
           rightElbowX = -0.34 - rightWeight * 0.44;
           rightWristX = 0.14 * rightWeight;
           rightWristY = -0.42 * rightWeight;
-          rightWristZ = -0.16 * rightWeight;
+          rightWristZ = 0.14 * rightWeight;
         } else if (envelope.activeSide === 'left') {
-          // Coherent open-palm left presentation gesture toward left spatial panel
           const lift = 0.22 + beat * 0.52;
-          leftShoulderX = -0.16 - lift * 0.34;
-          leftShoulderZ = 0.2 + lift * 0.16;
+          leftShoulderX = -0.18 - lift * 0.34;
+          leftShoulderZ = -(0.26 + lift * 0.16);
           leftElbowX = -0.38 - lift * 0.56;
           leftWristX = 0.16 * lift;
-          leftWristY = 0.54 * lift; // palm turns gracefully upward & outward
-          leftWristZ = 0.18 * lift;
+          leftWristY = 0.54 * lift;
+          leftWristZ = -0.16 * lift;
 
-          // Supporting opposite arm stays grounded & balanced
           rightShoulderX = -0.08;
-          rightShoulderZ = -0.17;
-          rightElbowX = -0.28;
+          rightShoulderZ = 0.24;
+          rightElbowX = -0.26;
           rightWristY = -0.12;
         } else {
-          // Coherent open-palm right presentation gesture toward News / Chart / Research card
           const lift = 0.22 + beat * (isDataIndicate ? 0.56 : 0.5);
-          rightShoulderX = -0.16 - lift * 0.36;
-          rightShoulderZ = -0.2 - lift * 0.18;
+          rightShoulderX = -0.18 - lift * 0.36;
+          rightShoulderZ = 0.26 + lift * 0.18;
           rightElbowX = -0.38 - lift * 0.58;
           rightWristX = (isDataIndicate ? 0.22 : 0.16) * lift;
           rightWristY = -(isDataIndicate ? 0.62 : 0.52) * lift;
-          rightWristZ = -0.18 * lift;
+          rightWristZ = 0.16 * lift;
 
-          // Supporting left arm stays grounded & composed
           leftShoulderX = -0.08;
-          leftShoulderZ = 0.17;
-          leftElbowX = -0.28;
+          leftShoulderZ = -0.24;
+          leftElbowX = -0.26;
           leftWristY = 0.12;
         }
       }

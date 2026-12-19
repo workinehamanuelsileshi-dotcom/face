@@ -7,8 +7,10 @@ import {
 } from '../types';
 import { SpatialPresentationEngine } from '../engines/SpatialPresentationEngine';
 
-export function usePresentationModeController() {
-  const [mode, setMode] = useState<PresentationMode>('companion');
+export function usePresentationModeController(
+  initialMode: PresentationMode = 'companion'
+) {
+  const [mode, setMode] = useState<PresentationMode>(initialMode);
   const [activePresentation, setActivePresentation] =
     useState<PresentationPayload | null>(null);
   const [activeView, setActiveView] = useState<PresentationViewType>('overview');

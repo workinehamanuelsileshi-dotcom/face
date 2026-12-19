@@ -17,7 +17,7 @@ export interface SentenceDeliveryTiming {
 }
 
 const SERIOUS_DISTRESS_RE =
-  /\b(died|passed away|funeral|grief|depressed|suicid|panic attack|hospital|emergency|fired|laid off|divorce|breakup|heartbroken|scared|terrified|anxious|overwhelmed|crying|lost my job|bad news|serious|worried sick)\b/i;
+  /\b(died|passed away|funeral|grief|depressed|suicid|panic attack|hospital|emergency|fired|laid off|divorce|breakup|heartbroken|scared|terrified|anxious|overwhelmed|crying|lost my job|bad news|serious|worried sick|frustrat(?:ed|ing|ion)|nothing works|not working|doesn'?t work|keeps? failing|fed up|annoyed|irritated|burnt out|burned out|stressed)\b/i;
 
 const EXPLICIT_JOKE_RE =
   /\b(tell me (?:a |an |one )?(?:[a-z]+\s+){0,2}joke|say something funny|make me laugh|(?:got|know) (?:any|a)(?:\s+[a-z]+)? jokes?|another joke|hit me with a(?:\s+[a-z]+)? joke|cheer me up)\b/i;
@@ -42,7 +42,14 @@ export class ConversationalHumorEngine {
   private usedThemeHistory: string[] = [];
   private usedJokeFingerprints: string[] = [];
 
-  assessTurn(userInput: string, recentTurns: Array<{ role: string; content: string }>): HumorAssessment {
+  assessTurn(
+    userInput: string,
+    recentTurns: Array<{ role: string; content: string }>,
+    options?: { humorLevel?: number; playfulnessLevel?: number }
+  ): HumorAssessment {
+    const humorLevel = typeof options?.humorLevel === 'number' ? options.humorLevel : 55;
+    const playfulnessLevel =
+      typeof options?.playfulnessLevel === 'number' ? options.playfulnessLevel : 52;
     const text = userInput.trim();
     const recentCombined = recentTurns
       .slice(-3)
@@ -85,7 +92,7 @@ export class ConversationalHumorEngine {
       };
     }
 
-    if (userUsedHumor) {
+    if (userUsedHumor && (humorLevel >= 15 || playfulnessLevel >= 25)) {
       return {
         shouldUseHumor: true,
         isExplicitJokeRequest: false,
@@ -96,10 +103,23 @@ export class ConversationalHumorEngine {
       };
     }
 
-    // Occasional light wit when conversation is relaxed & casual (not every turn)
+    // Calibrate unsolicited light wit frequency from humor + playfulness preferences
+    if (humorLevel < 22 && playfulnessLevel < 30) {
+      return {
+        shouldUseHumor: false,
+        isExplicitJokeRequest: false,
+        userUsedHumor: false,
+        recommendedAngle: 'none',
+        avoidedJokeThemes: [...this.usedJokeFingerprints],
+        suggestedThemeTag: pickedTheme,
+      };
+    }
+
     const assistantTurnsSinceJoke = this.turnsSinceHumor(recentTurns);
     const isCasualBanter = text.length < 110 && !/\b(error|bug|crash|fail|urgent)\b/i.test(text);
-    const shouldSlipLightWit = isCasualBanter && assistantTurnsSinceJoke >= 3;
+    const combinedSocial = humorLevel * 0.65 + playfulnessLevel * 0.35;
+    const minTurnsBetween = combinedSocial >= 75 ? 1 : combinedSocial >= 48 ? 3 : 5;
+    const shouldSlipLightWit = isCasualBanter && assistantTurnsSinceJoke >= minTurnsBetween;
 
     return {
       shouldUseHumor: shouldSlipLightWit,

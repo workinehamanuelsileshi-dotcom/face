@@ -50,30 +50,30 @@ export class ContextualCameraController {
     if (cameraPreset === 'user_priority' || (mode === 'intelligence' && faceState === 'listening')) {
       return {
         posX: pointerNorm.x * 0.05,
-        posY: (isDesktop ? 1.26 : 1.22) + pointerNorm.y * 0.03,
-        posZ: isNarrow ? 2.95 : 2.52,
+        posY: (isDesktop ? 1.10 : 1.06) + pointerNorm.y * 0.03,
+        posZ: isNarrow ? 2.70 : 2.26,
         lookX: 0,
-        lookY: isDesktop ? 1.21 : 1.12,
+        lookY: isDesktop ? 1.04 : 0.96,
         lookZ: 0,
-        fov: 33,
+        fov: 32,
         dampLambda: 7.4,
       };
     }
 
-    // 2. State A: Personal Close-Up (default conversation & casual turns)
+    // 2. State A: Personal Close-Up (Reference Image 1 framing: full spherical head + soft upper shoulders)
     if (
       cameraPreset === 'closeup' ||
       (mode === 'companion' &&
         (researchPhase === 'idle' || researchPhase === 'followup'))
     ) {
       return {
-        posX: pointerNorm.x * 0.04,
-        posY: 1.38 + pointerNorm.y * 0.025,
-        posZ: isNarrow ? 2.25 : 1.92,
+        posX: pointerNorm.x * 0.035,
+        posY: 1.15 + pointerNorm.y * 0.02,
+        posZ: isNarrow ? 1.94 : 1.66,
         lookX: 0,
-        lookY: 1.33,
+        lookY: 1.12,
         lookZ: 0,
-        fov: 31,
+        fov: 29.5,
         dampLambda: 5.2,
       };
     }
@@ -81,22 +81,22 @@ export class ContextualCameraController {
     // 3. Transitional pull-back during initial request understanding
     if (cameraPreset === 'medium_transition' || researchPhase === 'understanding') {
       return {
-        posX: pointerNorm.x * 0.08,
-        posY: 1.22 + pointerNorm.y * 0.04,
-        posZ: isNarrow ? 3.15 : 2.68,
+        posX: pointerNorm.x * 0.07,
+        posY: 1.0 + pointerNorm.y * 0.035,
+        posZ: isNarrow ? 2.66 : 2.26,
         lookX: 0,
-        lookY: 1.12,
+        lookY: 0.9,
         lookZ: -0.04,
-        fov: 34,
+        fov: 32.5,
         dampLambda: 5.6,
       };
     }
 
-    // 4. State B: Wide Cinematic Research & Presenter Shot (desktop vs mobile)
-    const basePosY = isDesktop ? 1.04 : 0.95;
-    const basePosZ = isDesktop ? 3.88 : isNarrow ? 4.48 : 4.05;
-    const baseLookY = isDesktop ? 0.88 : 0.62;
-    const baseFov = isDesktop ? 37.5 : 39;
+    // 4. State B: Wide Cinematic Research & Presenter Shot (Reference Image 2 full-body framing)
+    const basePosY = isDesktop ? 0.86 : 0.78;
+    const basePosZ = isDesktop ? 2.66 : isNarrow ? 3.5 : 3.0;
+    const baseLookY = isDesktop ? 0.74 : 0.62;
+    const baseFov = isDesktop ? 34 : 36;
 
     let posX = pointerNorm.x * 0.13;
     let posY = basePosY + pointerNorm.y * 0.06;
@@ -109,10 +109,10 @@ export class ContextualCameraController {
     if (cameraPreset === 'detailed_inspection') {
       return {
         posX: isDesktop ? 0.34 : 0.16,
-        posY: 1.06 + pointerNorm.y * 0.04,
-        posZ: isNarrow ? 2.85 : 2.38,
+        posY: 0.92 + pointerNorm.y * 0.04,
+        posZ: isNarrow ? 2.74 : 2.26,
         lookX: isDesktop ? 0.24 : 0.1,
-        lookY: 0.78,
+        lookY: 0.72,
         lookZ: 0.08,
         fov: 32,
         dampLambda: 6.2,
@@ -124,19 +124,19 @@ export class ContextualCameraController {
         posX -= 0.28;
         posZ -= 0.24;
         lookX = -0.16;
-        fov = 36.5;
+        fov = 35.5;
       } else if (cameraPreset === 'focus_right') {
         posX += 0.28;
         posZ -= 0.24;
         lookX = 0.16;
-        fov = 36.5;
+        fov = 35.5;
       } else if (cameraPreset === 'focus_chart') {
         posX += 0.34;
         posY += 0.03;
         posZ -= 0.22;
         lookX = 0.19;
         lookY += 0.04;
-        fov = 36.5;
+        fov = 35.5;
       }
     }
 

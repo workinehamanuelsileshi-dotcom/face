@@ -1,17 +1,25 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { SpatialPresentationStage } from './components/SpatialPresentationStage';
 import { InteractionDock } from './components/InteractionDock';
+import { SettingsModal } from './components/SettingsModal';
 import { useFaceController } from './controllers/useFaceController';
 import { useVoiceInteractionController } from './controllers/VoiceInteractionController';
 import { useAdaptiveInteractionController } from './controllers/AdaptiveInteractionController';
-import { loadStoredSettings, saveStoredSettings } from './utils/storage';
-import { Settings, Theme } from './types';
+import { SpatialPersistenceManager } from './controllers/SpatialPersistenceManager';
+import { getCharacterProfile } from './profiles/CharacterProfile';
+import {
+  DEFAULT_SETTINGS,
+  loadStoredSettings,
+  saveStoredSettings,
+} from './utils/storage';
+import { CompanionEmotion, Settings, Theme } from './types';
 import {
   AlertTriangle,
   FolderOpen,
   LogIn,
   LogOut,
   Moon,
+  SlidersHorizontal,
   Sun,
   Trash2,
   Volume2,
@@ -55,6 +63,9 @@ export default function App() {
 
   const [inputText, setInputText] = useState('');
   const [headerSpacesOpen, setHeaderSpacesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const cloudSyncedUidRef = useRef<string | null>(null);
+  const cloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const submitUserInputRef = useRef<(transcript: string) => Promise<void>>(
     async () => {}
@@ -92,6 +103,8 @@ export default function App() {
     settings: {
       voiceSpeed: settings.voiceSpeed,
       voiceVolume: settings.voiceVolume,
+      voiceExpressiveness: settings.voiceExpressiveness,
+      characterId: settings.characterId,
       autoListen: settings.autoListen,
       aiVoiceName: settings.aiVoiceName,
       voiceOutputEnabled: settings.voiceOutputEnabled,
@@ -103,6 +116,10 @@ export default function App() {
   });
 
   const adaptive = useAdaptiveInteractionController({
+    characterId: settings.characterId,
+    personality: settings.personality,
+    expressionAnimation: settings.expressionAnimation,
+    interaction: settings.interaction,
     faceState,
     isSpeaking,
     voiceName: settings.aiVoiceName,
@@ -130,7 +147,42 @@ export default function App() {
 
   useEffect(() => {
     saveStoredSettings(settings);
-  }, [settings]);
+    const user = adaptive.currentUser;
+    if (
+      user?.uid &&
+      user.emailVerified &&
+      cloudSyncedUidRef.current === user.uid
+    ) {
+      if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
+      cloudSaveTimerRef.current = setTimeout(() => {
+        void SpatialPersistenceManager.saveUserPreferences(user, settings);
+      }, 650);
+    }
+    return () => {
+      if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
+    };
+  }, [adaptive.currentUser, settings]);
+
+  useEffect(() => {
+    if (!adaptive.authReady) return;
+    const user = adaptive.currentUser;
+    if (!user?.uid) {
+      cloudSyncedUidRef.current = null;
+      return;
+    }
+    if (cloudSyncedUidRef.current === user.uid) return;
+    let cancelled = false;
+    SpatialPersistenceManager.loadUserPreferences(user).then((cloudPrefs) => {
+      if (cancelled) return;
+      cloudSyncedUidRef.current = user.uid;
+      if (cloudPrefs) {
+        setSettings(cloudPrefs);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [adaptive.authReady, adaptive.currentUser]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -148,6 +200,9 @@ export default function App() {
 
   const handleToggleMic = (e?: React.MouseEvent) => {
     e?.stopPropagation();
+    if (isSpeaking) {
+      adaptive.interruptExplanationSpeech();
+    }
     toggleMic();
   };
 
@@ -163,7 +218,7 @@ export default function App() {
 
   const handleFaceSingleTap = useCallback(() => {
     if (isSpeaking) {
-      stopSpeaking(true);
+      adaptive.interruptExplanationSpeech();
       return;
     }
     if (isVoiceActive || isRecordingAudio) {
@@ -174,20 +229,47 @@ export default function App() {
       triggerAcknowledgment();
     }
   }, [
-    adaptive.isProcessing,
+    adaptive,
     isRecordingAudio,
     isSpeaking,
     isVoiceActive,
     stopListening,
-    stopSpeaking,
     triggerAcknowledgment,
   ]);
 
   const handleFaceInterruptSpeaking = useCallback(() => {
     if (isSpeaking) {
-      stopSpeaking(true);
+      adaptive.interruptExplanationSpeech();
     }
-  }, [isSpeaking, stopSpeaking]);
+  }, [adaptive, isSpeaking]);
+
+  const handleTestVoice = useCallback(
+    (emotion: CompanionEmotion, phrase?: string) => {
+      const activeProfile = getCharacterProfile(settingsRef.current.characterId);
+      const samplePhrase =
+        phrase ||
+        `Hi there! I'm ${activeProfile.label} speaking with the ${settingsRef.current.aiVoiceName} voice. Everything is connected and ready.`;
+      setExpressionBlend({ primary: emotion, intensity: 0.95 });
+      if (!settingsRef.current.voiceOutputEnabled) {
+        setSettings((prev) => ({ ...prev, voiceOutputEnabled: true }));
+        setTimeout(() => {
+          void speakText(samplePhrase, { emotion });
+        }, 40);
+      } else {
+        void speakText(samplePhrase, { emotion });
+      }
+    },
+    [setExpressionBlend, speakText]
+  );
+
+  const handleResetAllSettings = useCallback(() => {
+    setSettings({
+      ...DEFAULT_SETTINGS,
+      personality: { ...DEFAULT_SETTINGS.personality },
+      expressionAnimation: { ...DEFAULT_SETTINGS.expressionAnimation },
+      interaction: { ...DEFAULT_SETTINGS.interaction },
+    });
+  }, []);
 
   const displayCaptionText =
     interimTranscript || adaptive.liveCaption?.text || errorMessage;
@@ -334,6 +416,16 @@ export default function App() {
               <Moon className="w-4 h-4" />
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="Open character and personalization settings"
+            title="Personalization & Character"
+            className="h-9 w-9 rounded-xl bg-white dark:bg-[#161618] border border-[#EAEAEA] dark:border-zinc-800 text-[#111111] dark:text-zinc-200 hover:bg-[#EAEAEA]/50 dark:hover:bg-zinc-800 transition-colors flex items-center justify-center"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
         </div>
       </header>
 
@@ -341,6 +433,9 @@ export default function App() {
       <SpatialPresentationStage
         mode={adaptive.mode}
         theme={theme}
+        characterId={settings.characterId}
+        expressionAnimation={settings.expressionAnimation}
+        interaction={settings.interaction}
         faceState={faceState}
         expressionBlend={expressionBlend}
         statusLabel={statusLabel}
@@ -364,6 +459,7 @@ export default function App() {
         activeSentenceIndex={adaptive.activeSentenceIndex}
         activeProcessStepIndex={adaptive.activeProcessStepIndex}
         spokenText={adaptive.spokenText}
+        lastUserMessage={adaptive.lastUserMessage}
         renderQuality={adaptive.renderQuality}
         selected3DObject={adaptive.selected3DObject}
         hovered3DObject={adaptive.hovered3DObject}
@@ -479,6 +575,16 @@ export default function App() {
           />
         </div>
       </footer>
+
+      <SettingsModal
+        isOpen={settingsOpen}
+        settings={settings}
+        theme={theme}
+        onUpdateSettings={setSettings}
+        onResetAllSettings={handleResetAllSettings}
+        onTestVoice={handleTestVoice}
+        onClose={() => setSettingsOpen(false)}
+      />
     </div>
   );
 }

@@ -1,9 +1,12 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
+  CharacterProfileId,
   CommunicationState,
   ExplainerSubjectDomain,
+  ExpressionAnimationPreferences,
   ExpressionBlend,
+  InteractionPreferences,
   PresentationLayoutType,
   PresentationMode,
   PresentationPayload,
@@ -16,15 +19,17 @@ import {
   SpatialSelectionInfo,
   Theme,
 } from '../types';
-import { buildRobot3DModel, RobotRigHandles } from '../3d/Robot3DModel';
-import { GazeTrackingController } from './GazeTrackingController';
-import { HeadAlignmentController } from './HeadAlignmentController';
+import { CharacterAdapter, loadCharacterAdapter } from '../3d/CharacterRigAdapter';
+import { DEFAULT_CHARACTER_PROFILE_ID } from '../profiles/CharacterProfile';
+import {
+  DEFAULT_EXPRESSION_ANIMATION,
+  DEFAULT_INTERACTION_PREFS,
+} from '../utils/storage';
 import { PresentationAwarenessController } from './PresentationAwarenessController';
 import { SpeechGestureSynchronizer } from './SpeechGestureSynchronizer';
 import { AdaptiveRenderingController } from './AdaptiveRenderingController';
 import { PresentationFocusController } from './PresentationFocusController';
 import { SpatialInterfaceController } from './SpatialInterfaceController';
-import { RobotSpatialInteractionController } from './RobotSpatialInteractionController';
 import { CameraOrchestrationController } from './CameraOrchestrationController';
 import { ObjectSelectionManager } from './ObjectSelectionManager';
 import { ThreeDObjectInteractionController } from './ThreeDObjectInteractionController';
@@ -32,6 +37,9 @@ import { ThreeDObjectInteractionController } from './ThreeDObjectInteractionCont
 export interface SpatialSceneLiveState {
   mode: PresentationMode;
   theme: Theme;
+  characterId?: CharacterProfileId;
+  expressionAnimation?: ExpressionAnimationPreferences;
+  interaction?: InteractionPreferences;
   faceState: CommunicationState;
   expressionBlend?: ExpressionBlend;
   researchPhase: ResearchPhase;
@@ -47,6 +55,8 @@ export interface SpatialSceneLiveState {
   activeProcessStepIndex: number;
   activeSentenceIndex?: number;
   spokenText: string;
+  lastUserMessage?: string;
+  isPausedForReading?: boolean;
   reducedMotion: boolean;
   renderQuality: RenderQualityMode;
   selected3DObject: SpatialSelectionInfo | null;
@@ -164,7 +174,11 @@ export class SpatialSceneManager {
   private camera!: THREE.PerspectiveCamera;
   private pmremGenerator!: THREE.PMREMGenerator;
   private envRenderTarget: THREE.WebGLRenderTarget | null = null;
-  private rig!: RobotRigHandles;
+  private characterHostGroup = new THREE.Group();
+  private activeAdapter: CharacterAdapter | null = null;
+  private requestedCharacterId: CharacterProfileId | null = null;
+  private loadRequestSeq = 0;
+  private emptyHandProbe = new THREE.Vector3(0, 0.9, 0.2);
 
   private floorMaterial!: THREE.ShadowMaterial;
   private stageGridMat!: THREE.MeshBasicMaterial;
@@ -181,11 +195,8 @@ export class SpatialSceneManager {
 
   private cameraCtrl = new CameraOrchestrationController();
   private selectionMgr = new ObjectSelectionManager();
-  private gazeCtrl = new GazeTrackingController();
-  private headCtrl = new HeadAlignmentController();
   private awarenessCtrl = new PresentationAwarenessController();
   private speechSync = new SpeechGestureSynchronizer();
-  private robotSpatialCtrl = new RobotSpatialInteractionController();
   private objectInteraction = new ThreeDObjectInteractionController();
   private spatialUi!: SpatialInterfaceController;
   private renderCtrl = new AdaptiveRenderingController();
@@ -197,7 +208,7 @@ export class SpatialSceneManager {
   private targetWorldProbe = new THREE.Vector3(0.88, 1.24, -0.34);
   private secondaryTargetWorldProbe = new THREE.Vector3(-0.88, 1.24, -0.34);
   private projectProbe = new THREE.Vector3();
-  private neutralRimColorLight = new THREE.Color('#C7D7E8');
+  private neutralRimColorLight = new THREE.Color('#AEBFD4');
   private labRimColor = new THREE.Color('#38BDF8');
   private tmpColor = new THREE.Color();
 
@@ -248,7 +259,7 @@ export class SpatialSceneManager {
     this.renderer.setSize(width, height);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 0.96;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
@@ -259,7 +270,7 @@ export class SpatialSceneManager {
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2('#F7F7F7', 0.045);
+    this.scene.fog = new THREE.FogExp2('#F7F7F7', 0.04);
 
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     const roomEnv = new RoomEnvironment();
@@ -270,10 +281,10 @@ export class SpatialSceneManager {
     this.camera = new THREE.PerspectiveCamera(31, width / height, 0.1, 30);
 
     // Three-point studio lighting + cool sky/ground fill + spatial lab bounce light
-    this.hemiLight = new THREE.HemisphereLight('#FFFFFF', '#CBD2DC', 0.72);
+    this.hemiLight = new THREE.HemisphereLight('#FFFFFF', '#97A4B8', 0.58);
     this.scene.add(this.hemiLight);
 
-    this.keyLight = new THREE.DirectionalLight('#FFFDF9', 1.48);
+    this.keyLight = new THREE.DirectionalLight('#FFFDF8', 1.18);
     this.keyLight.position.set(2.4, 4.2, 3.4);
     if (!this.isSoftwareGl) {
       this.keyLight.castShadow = true;
@@ -290,11 +301,11 @@ export class SpatialSceneManager {
     }
     this.scene.add(this.keyLight);
 
-    this.rimLight = new THREE.DirectionalLight('#C7D7E8', 0.98);
+    this.rimLight = new THREE.DirectionalLight('#AEBFD4', 0.68);
     this.rimLight.position.set(-2.9, 2.3, -2.2);
     this.scene.add(this.rimLight);
 
-    this.fillLight = new THREE.DirectionalLight('#F9F5EE', 0.42);
+    this.fillLight = new THREE.DirectionalLight('#F9F5EE', 0.28);
     this.fillLight.position.set(-2.0, 0.8, 2.6);
     this.scene.add(this.fillLight);
 
@@ -341,15 +352,15 @@ export class SpatialSceneManager {
     this.contactShadowPlane.position.y = 0.002;
     this.scene.add(this.contactShadowPlane);
 
-    // Preserve the exact recognizable 3D Robot rig
-    this.rig = buildRobot3DModel();
-    this.scene.add(this.rig.root);
+    // Character host mounts only the active 3D character rig & disposes inactive ones
+    this.scene.add(this.characterHostGroup);
 
     this.spatialUi = new SpatialInterfaceController(maxAniso);
     this.scene.add(this.spatialUi.group);
 
     const initial = this.getLiveState();
     this.applyTheme(initial.theme);
+    this.ensureCharacterLoaded(initial.characterId || DEFAULT_CHARACTER_PROFILE_ID);
     this.cameraCtrl.snap(this.camera, {
       mode: initial.mode,
       researchPhase: initial.researchPhase,
@@ -381,25 +392,51 @@ export class SpatialSceneManager {
     this.rafId = requestAnimationFrame(this.tick);
   }
 
+  private ensureCharacterLoaded(characterId: CharacterProfileId): void {
+    if (this.requestedCharacterId === characterId) return;
+    this.requestedCharacterId = characterId;
+    const seq = ++this.loadRequestSeq;
+
+    void loadCharacterAdapter(characterId, this.activeTheme || this.getLiveState().theme)
+      .then((nextAdapter) => {
+        if (this.disposed || seq !== this.loadRequestSeq) {
+          nextAdapter.dispose();
+          return;
+        }
+        const prev = this.activeAdapter;
+        this.characterHostGroup.clear();
+        prev?.dispose();
+
+        this.activeAdapter = nextAdapter;
+        nextAdapter.setTheme(this.activeTheme || this.getLiveState().theme);
+        this.characterHostGroup.add(nextAdapter.root);
+      })
+      .catch((err) => {
+        console.warn('[SpatialSceneManager] Failed loading character:', characterId, err);
+      });
+  }
+
   private applyTheme(theme: Theme): void {
     if (this.activeTheme === theme) return;
     this.activeTheme = theme;
-    this.rig.setTheme(theme);
+    this.activeAdapter?.setTheme(theme);
 
     if (theme === 'dark') {
       this.scene.fog = new THREE.FogExp2('#0D0D0F', 0.048);
+      this.renderer.toneMappingExposure = 1.02;
       this.hemiLight.intensity = 0.54;
       this.hemiLight.groundColor.set('#1F242D');
-      this.keyLight.intensity = 1.32;
-      this.rimLight.intensity = 1.1;
+      this.keyLight.intensity = 1.24;
+      this.rimLight.intensity = 1.05;
       this.floorMaterial.opacity = 0.34;
       (this.contactShadowPlane.material as THREE.MeshBasicMaterial).opacity = 0.94;
     } else {
       this.scene.fog = new THREE.FogExp2('#F7F7F7', 0.036);
-      this.hemiLight.intensity = 0.74;
-      this.hemiLight.groundColor.set('#CBD2DC');
-      this.keyLight.intensity = 1.48;
-      this.rimLight.intensity = 0.96;
+      this.renderer.toneMappingExposure = 0.96;
+      this.hemiLight.intensity = 0.58;
+      this.hemiLight.groundColor.set('#97A4B8');
+      this.keyLight.intensity = 1.18;
+      this.rimLight.intensity = 0.68;
       this.floorMaterial.opacity = 0.14;
       (this.contactShadowPlane.material as THREE.MeshBasicMaterial).opacity = 0.72;
     }
@@ -624,7 +661,7 @@ export class SpatialSceneManager {
       e,
       this.renderer.domElement,
       this.camera,
-      this.rig,
+      this.activeAdapter?.root || null,
       this.spatialUi.getInteractiveTargets(),
       this.cameraCtrl,
       this.spatialUi.layoutCtrl,
@@ -638,7 +675,7 @@ export class SpatialSceneManager {
       e,
       this.renderer.domElement,
       this.camera,
-      this.rig,
+      this.activeAdapter?.root || null,
       this.spatialUi.getInteractiveTargets(),
       this.buildInteractionHooks()
     );
@@ -694,6 +731,10 @@ export class SpatialSceneManager {
       state.renderQuality
     );
     this.applyTheme(state.theme);
+    this.ensureCharacterLoaded(state.characterId || DEFAULT_CHARACTER_PROFILE_ID);
+
+    const exprAnimPrefs = state.expressionAnimation || DEFAULT_EXPRESSION_ANIMATION;
+    const interactionPrefs = state.interaction || DEFAULT_INTERACTION_PREFS;
 
     const presId = state.activePresentation?.id || '';
     if (presId !== this.lastPresentationId) {
@@ -756,13 +797,33 @@ export class SpatialSceneManager {
       focus.side,
       this.targetWorldProbe
     );
-    const hasSecondaryTarget = compareTarget
+    let hasSecondaryTarget = compareTarget
       ? this.spatialUi.getAnchorWorldPosition(
           compareTarget.id,
           focus.side === 'left' ? 'right' : 'left',
           this.secondaryTargetWorldProbe
         )
       : false;
+
+    const isComparisonContext =
+      state.activeView === 'comparison' ||
+      state.layoutType === 'comparison' ||
+      focus.gestureIntent === 'connect';
+    if (!hasSecondaryTarget && isComparisonContext) {
+      hasSecondaryTarget = this.spatialUi.getAnchorWorldPosition(
+        'comparison_alt',
+        focus.side === 'left' ? 'right' : 'left',
+        this.secondaryTargetWorldProbe
+      );
+      if (!hasSecondaryTarget) {
+        this.secondaryTargetWorldProbe.set(
+          this.targetWorldProbe.x <= 0 ? 0.85 : -0.85,
+          1.22,
+          -0.32
+        );
+        hasSecondaryTarget = true;
+      }
+    }
 
     // 2. Unified Camera Orchestration (presets + focused 3D object framing + user orbit/zoom)
     const effectivePreset =
@@ -798,6 +859,7 @@ export class SpatialSceneManager {
       hasSelectedChartPoint: state.hasSelectedChartPoint,
       activeSentenceIndex: state.activeSentenceIndex,
       spokenText: state.spokenText,
+      lastUserMessage: state.lastUserMessage,
     });
 
     const gestureEnvelope = this.speechSync.update({
@@ -805,32 +867,14 @@ export class SpatialSceneManager {
       mode: state.mode,
       faceState: state.faceState,
       isSpeaking: state.isSpeaking,
+      isPausedForReading: state.isPausedForReading,
       speechAmplitude: state.speechAmplitude,
       presenterPosture: state.presenterPosture,
       cue,
       reducedMotion: state.reducedMotion,
     });
 
-    // 4. Real 3D Robot Body Kinematics toward active 3D target coordinates
-    const animResult = this.robotSpatialCtrl.update(this.rig, {
-      dt,
-      elapsed: this.elapsed,
-      mode: state.mode,
-      researchPhase: state.researchPhase,
-      faceState: state.faceState,
-      expressionBlend: state.expressionBlend,
-      isSpeaking: state.isSpeaking,
-      presenterPosture: state.presenterPosture,
-      focus,
-      envelope: gestureEnvelope,
-      targetWorldPos: this.targetWorldProbe,
-      secondaryTargetWorldPos: hasSecondaryTarget ? this.secondaryTargetWorldProbe : null,
-      hasActive3DSelection: Boolean(active3DSel),
-      isComparingObjects: Boolean(compareTarget),
-      reducedMotion: state.reducedMotion,
-    });
-
-    // 5. Camera-locked eye contact + natural object inspection glance
+    // 4. Update ONLY the currently active lazy-loaded character adapter
     const selectionGlanceSide: 'left' | 'right' | 'center' =
       this.targetWorldProbe.x < -0.1
         ? 'left'
@@ -838,41 +882,43 @@ export class SpatialSceneManager {
         ? 'right'
         : 'center';
 
-    const gaze = this.gazeCtrl.update(this.rig, {
-      dt,
-      elapsed: this.elapsed,
-      mode: state.mode,
-      researchPhase: state.researchPhase,
-      faceState: state.faceState,
-      expressionBlend: state.expressionBlend,
-      isSpeaking: state.isSpeaking,
-      acknowledgmentNonce: state.acknowledgmentNonce,
-      pointerNorm: this.pointerNorm,
-      pointerActive: this.pointerActive,
-      lastPointerMoveAt: this.lastPointerMoveAt,
-      contentGlanceSide: cue.glanceSide,
-      contentGlanceNonce: cue.cueNonce,
-      selectionGlanceNonce: this.selectionGlanceNonce,
-      selectionGlanceSide,
-      researchGlanceSide: animResult.researchGlanceSide,
-      emphasisHold: gestureEnvelope.emphasisHold,
-      reducedMotion: state.reducedMotion,
-      cameraPosition: this.camera.position,
-    });
+    const animResult = this.activeAdapter
+      ? this.activeAdapter.update({
+          dt,
+          elapsed: this.elapsed,
+          mode: state.mode,
+          researchPhase: state.researchPhase,
+          faceState: state.faceState,
+          expressionBlend: state.expressionBlend,
+          isSpeaking: state.isSpeaking,
+          speechAmplitude: state.speechAmplitude,
+          acknowledgmentNonce: state.acknowledgmentNonce,
+          presenterPosture: state.presenterPosture,
+          focus,
+          envelope: gestureEnvelope,
+          targetWorldPos: this.targetWorldProbe,
+          secondaryTargetWorldPos: hasSecondaryTarget ? this.secondaryTargetWorldProbe : null,
+          hasActive3DSelection: Boolean(active3DSel),
+          isComparingObjects: Boolean(compareTarget),
+          pointerNorm: this.pointerNorm,
+          pointerActive: this.pointerActive,
+          lastPointerMoveAt: this.lastPointerMoveAt,
+          contentGlanceSide: cue.glanceSide,
+          contentGlanceNonce: cue.cueNonce,
+          selectionGlanceNonce: this.selectionGlanceNonce,
+          selectionGlanceSide,
+          cameraPosition: this.camera.position,
+          reducedMotion: state.reducedMotion,
+          expressionAnimation: exprAnimPrefs,
+          interaction: interactionPrefs,
+        })
+      : {
+          handWorldPos: this.emptyHandProbe,
+          handTetherActive: false,
+          researchGlanceSide: 'center' as const,
+        };
 
-    this.headCtrl.update(this.rig, {
-      dt,
-      elapsed: this.elapsed,
-      faceState: state.faceState,
-      expressionBlend: state.expressionBlend,
-      behaviorContext: gestureEnvelope.behaviorContext,
-      speechAmplitude: state.speechAmplitude,
-      isSpeaking: state.isSpeaking,
-      reducedMotion: state.reducedMotion,
-      gaze,
-    });
-
-    // 6. Update all interactive 3D Panels, 3D Chart, 3D Diagram, 3D Knowledge Graph & Subject 3D Explainer
+    // 5. Update all interactive 3D Panels, 3D Chart, 3D Diagram, 3D Knowledge Graph & Subject 3D Explainer
     this.spatialUi.update({
       dt,
       elapsed: this.elapsed,
@@ -933,21 +979,22 @@ export class SpatialSceneManager {
       }
     }
 
-    // 8. Studio -> Spatial Laboratory Lighting Shift
+    // 8. Studio -> Spatial Laboratory Lighting Shift (honors Cinematic/Balanced/Compact style)
     const inLab =
       state.mode === 'intelligence' ||
       (state.researchPhase !== 'idle' && state.researchPhase !== 'followup');
     const eco = this.renderCtrl.isEcoActive(this.isSoftwareGl, state.renderQuality);
+    const cinematicBoost = interactionPrefs.visualPresentationStyle === 'cinematic' ? 1.25 : 1.0;
 
     this.holoFillLight.intensity = THREE.MathUtils.damp(
       this.holoFillLight.intensity,
-      inLab && !eco ? (state.theme === 'dark' ? 0.62 : 0.28) : 0,
+      inLab && !eco ? (state.theme === 'dark' ? 0.62 : 0.28) * cinematicBoost : 0,
       4.5,
       dt
     );
     this.stageGridMat.opacity = THREE.MathUtils.damp(
       this.stageGridMat.opacity,
-      inLab ? (state.theme === 'dark' ? 0.72 : 0.45) : 0.12,
+      inLab ? (state.theme === 'dark' ? 0.72 : 0.42) : 0,
       4.5,
       dt
     );
@@ -958,7 +1005,7 @@ export class SpatialSceneManager {
     }
     this.rimLight.color.lerp(this.tmpColor, Math.min(1, dt * 4));
 
-    const shadowScale = state.mode === 'intelligence' ? 1.04 : 0.92;
+    const shadowScale = state.mode === 'intelligence' ? 0.96 : 0.86;
     this.contactShadowPlane.scale.set(shadowScale, 1, shadowScale);
 
     this.renderer.render(this.scene, this.camera);
@@ -967,6 +1014,7 @@ export class SpatialSceneManager {
 
   dispose(): void {
     this.disposed = true;
+    this.loadRequestSeq++;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -987,7 +1035,9 @@ export class SpatialSceneManager {
     }
 
     this.spatialUi?.dispose();
-    this.rig?.dispose();
+    this.characterHostGroup.clear();
+    this.activeAdapter?.dispose();
+    this.activeAdapter = null;
     this.floorMaterial?.dispose();
     this.stageGridPlane?.geometry?.dispose();
     this.stageGridMat?.dispose();
